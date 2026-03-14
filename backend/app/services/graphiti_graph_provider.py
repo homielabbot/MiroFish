@@ -130,6 +130,15 @@ class GraphitiGraphProvider(GraphProvider):
     def _get_client(self) -> Graphiti:
         with self._client_lock:
             if self._client is None:
+                # Graphiti defaults to OpenAIClient() which reads OPENAI_API_KEY.
+                # Bridge MiroFish's LLM_API_KEY so users don't need a separate env var.
+                import os
+                from ..config import Config
+                if Config.LLM_API_KEY and not os.environ.get('OPENAI_API_KEY'):
+                    os.environ['OPENAI_API_KEY'] = Config.LLM_API_KEY
+                if Config.LLM_BASE_URL and not os.environ.get('OPENAI_BASE_URL'):
+                    os.environ['OPENAI_BASE_URL'] = Config.LLM_BASE_URL
+
                 self._client = Graphiti(
                     uri=self._neo4j_uri,
                     user=self._neo4j_user,
