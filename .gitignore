@@ -56,5 +56,8 @@ backend/logs/
 # 上传文件
 backend/uploads/
 
+# Seed / sample docs — project-specific data, not for public fork
+seeds/
+
 # Docker 数据
 data/

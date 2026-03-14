@@ -438,7 +438,7 @@ class ZepToolsService:
             self._llm_client = LLMClient()
         return self._llm_client
     
-    def _call_with_retry(self, func, operation_name: str, max_retries: int = None):
+    def _call_with_retry(self, func, operation_name: str, max_retries: int = None, fallback_on_error=True):
         """带重试机制的API调用"""
         max_retries = max_retries or self.MAX_RETRIES
         last_exception = None
@@ -459,6 +459,10 @@ class ZepToolsService:
                 else:
                     logger.error(f"Zep {operation_name} 在 {max_retries} 次尝试后仍失败: {str(e)}")
         
+        # Return None instead of raising to allow graceful degradation
+        if fallback_on_error:
+            logger.warning(f"Zep {operation_name} failed after retries, returning None for graceful degradation")
+            return None
         raise last_exception
     
     def search_graph(

@@ -21,6 +21,11 @@ from queue import Queue
 from ..config import Config
 from ..utils.logger import get_logger
 from .zep_graph_memory_updater import ZepGraphMemoryManager
+from .graphiti_memory_updater import GraphitiMemoryManager
+try:
+    from .graphiti_memory_updater import GRAPHITI_AVAILABLE
+except ImportError:
+    GRAPHITI_AVAILABLE = False
 from .simulation_ipc import SimulationIPCClient, CommandType, IPCResponse
 
 logger = get_logger('mirofish.simulation_runner')
@@ -374,12 +379,20 @@ class SimulationRunner:
                 raise ValueError("启用图谱记忆更新时必须提供 graph_id")
             
             try:
+                # Try Zep Cloud first
                 ZepGraphMemoryManager.create_updater(simulation_id, graph_id)
                 cls._graph_memory_enabled[simulation_id] = True
-                logger.info(f"已启用图谱记忆更新: simulation_id={simulation_id}, graph_id={graph_id}")
+                logger.info(f"已启用Zep图谱记忆更新: simulation_id={simulation_id}, graph_id={graph_id}")
             except Exception as e:
-                logger.error(f"创建图谱记忆更新器失败: {e}")
-                cls._graph_memory_enabled[simulation_id] = False
+                logger.warning(f"Zep Cloud failed, trying Graphiti: {e}")
+                try:
+                    # Fall back to self-hosted Graphiti
+                    GraphitiMemoryManager.create_updater(simulation_id, graph_id)
+                    cls._graph_memory_enabled[simulation_id] = True
+                    logger.info(f"已启用Graphiti图谱记忆更新: simulation_id={simulation_id}, graph_id={graph_id}")
+                except Exception as e2:
+                    logger.error(f"创建图谱记忆更新器失败 (Zep和Graphiti均失败): {e2}")
+                    cls._graph_memory_enabled[simulation_id] = False
         else:
             cls._graph_memory_enabled[simulation_id] = False
         
@@ -548,13 +561,17 @@ class SimulationRunner:
             cls._save_run_state(state)
         
         finally:
-            # 停止图谱记忆更新器
+            # 停止图谱记忆更新器 (try Zep first, then Graphiti)
             if cls._graph_memory_enabled.get(simulation_id, False):
                 try:
                     ZepGraphMemoryManager.stop_updater(simulation_id)
-                    logger.info(f"已停止图谱记忆更新: simulation_id={simulation_id}")
-                except Exception as e:
-                    logger.error(f"停止图谱记忆更新器失败: {e}")
+                    logger.info(f"已停止Zep图谱记忆更新: simulation_id={simulation_id}")
+                except Exception:
+                    try:
+                        GraphitiMemoryManager.stop_updater(simulation_id)
+                        logger.info(f"已停止Graphiti图谱记忆更新: simulation_id={simulation_id}")
+                    except Exception as e2:
+                        logger.error(f"停止图谱记忆更新器失败: {e2}")
                 cls._graph_memory_enabled.pop(simulation_id, None)
             
             # 清理进程资源
@@ -600,6 +617,9 @@ class SimulationRunner:
         graph_updater = None
         if graph_memory_enabled:
             graph_updater = ZepGraphMemoryManager.get_updater(state.simulation_id)
+            if graph_updater is None:
+                # Fall back to Graphiti
+                graph_updater = GraphitiMemoryManager.get_updater(state.simulation_id)
         
         try:
             with open(log_path, 'r', encoding='utf-8') as f:
@@ -804,13 +824,17 @@ class SimulationRunner:
         state.completed_at = datetime.now().isoformat()
         cls._save_run_state(state)
         
-        # 停止图谱记忆更新器
+        # 停止图谱记忆更新器 (try Zep first, then Graphiti)
         if cls._graph_memory_enabled.get(simulation_id, False):
             try:
                 ZepGraphMemoryManager.stop_updater(simulation_id)
-                logger.info(f"已停止图谱记忆更新: simulation_id={simulation_id}")
-            except Exception as e:
-                logger.error(f"停止图谱记忆更新器失败: {e}")
+                logger.info(f"已停止Zep图谱记忆更新: simulation_id={simulation_id}")
+            except Exception:
+                try:
+                    GraphitiMemoryManager.stop_updater(simulation_id)
+                    logger.info(f"已停止Graphiti图谱记忆更新: simulation_id={simulation_id}")
+                except Exception as e2:
+                    logger.error(f"停止图谱记忆更新器失败: {e2}")
             cls._graph_memory_enabled.pop(simulation_id, None)
         
         logger.info(f"模拟已停止: {simulation_id}")
@@ -1202,6 +1226,10 @@ class SimulationRunner:
         # 首先停止所有图谱记忆更新器（stop_all 内部会打印日志）
         try:
             ZepGraphMemoryManager.stop_all()
+        except Exception:
+            pass
+        try:
+            GraphitiMemoryManager.stop_all()
         except Exception as e:
             logger.error(f"停止图谱记忆更新器失败: {e}")
         cls._graph_memory_enabled.clear()

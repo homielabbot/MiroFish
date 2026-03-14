@@ -51,9 +51,15 @@ def _fetch_page_with_retry(
                 delay *= 2
             else:
                 logger.error(f"Zep {page_description} failed after {max_retries} attempts: {str(e)}")
+        except Exception as e:
+            # Handle rate limits and other non-retryable errors gracefully
+            last_exception = e
+            logger.error(f"Zep {page_description} failed with non-retryable error: {str(e)[:100]}")
+            break
 
-    assert last_exception is not None
-    raise last_exception
+    # Return empty list instead of raising to allow graceful degradation
+    logger.warning(f"Zep {page_description} returning empty list due to errors")
+    return []
 
 
 def fetch_all_nodes(
