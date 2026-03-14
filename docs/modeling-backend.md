@@ -59,11 +59,13 @@ with their OpenAI/Codex account.
 | `get_llm_client()` resolves OAuth token | ✅ Implemented |
 | `oasis_profile_generator.py` uses selector | ✅ Patched |
 | `simulation_config_generator.py` uses selector | ✅ Patched |
+| `report_agent.py` uses selector | ✅ Patched |
+| `zep_tools.py` lazy `llm` property uses selector | ✅ Patched |
+| `ontology_generator.py` uses selector | ✅ Patched |
 | Full OAuth PKCE login/redirect flow | 🚧 Scaffolded (blocked on OpenAI publishing public OAuth App registration) |
 | OpenClaw "openai-codex" provider broker | 🚧 TODO |
 | Token auto-refresh | 🚧 TODO |
 | `/api/auth/codex/status` endpoint | 🚧 TODO |
-| Call sites in `report_agent.py`, `zep_tools.py`, `ontology_generator.py` | ✅ Already use `LLMClient` (will respect selector once TODO below is done) |
 
 **Important limitation:**  
 An OpenAI OAuth access token that grants quota on `api.openai.com/v1` is
@@ -112,17 +114,17 @@ result = llm.chat([{"role": "user", "content": "Hello"}])
 
 | File | Status |
 |------|--------|
-| `services/oasis_profile_generator.py` | ✅ Patched — uses `get_llm_client()` via `ModelingBackendSelector` |
-| `services/simulation_config_generator.py` | ✅ Patched — uses `get_llm_client()` via `ModelingBackendSelector` |
-| `services/report_agent.py` | ✅ Already uses `LLMClient` — transparent once `LLMClient` injects from selector (TODO) |
-| `services/zep_tools.py` | ✅ Already uses `LLMClient` — same TODO |
-| `services/local_tools_service.py` | ✅ Already uses `LLMClient` — same TODO |
-| `services/ontology_generator.py` | ✅ Already uses `LLMClient` — same TODO |
+| `services/oasis_profile_generator.py` | ✅ Patched — uses `get_llm_client()` |
+| `services/simulation_config_generator.py` | ✅ Patched — uses `get_llm_client()` |
+| `services/report_agent.py` | ✅ Patched — `ReportAgent.__init__` uses `get_llm_client()` |
+| `services/zep_tools.py` | ✅ Patched — lazy `llm` property uses `get_llm_client()` |
+| `services/local_tools_service.py` | ✅ Covered — inherits from `ZepToolsService`; `llm` property now honours selector |
+| `services/ontology_generator.py` | ✅ Patched — `OntologyGenerator.__init__` uses `get_llm_client()` |
 
-**TODO (follow-up PR):** Make `LLMClient()` default constructor call
-`get_llm_client()` or at least honor `MODELING_BACKEND` directly, so all
-existing `LLMClient()` call sites in `report_agent.py` etc. automatically
-pick up the backend selector without requiring changes at each call site.
+All major LLM call sites now route through `get_llm_client()` and honour the
+`MODELING_BACKEND` selector. The only remaining `LLMClient()` bare
+construction is inside `ModelingBackend.build_client()` itself (intentional —
+that is the `api_key` mode implementation path).
 
 ---
 

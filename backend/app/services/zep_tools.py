@@ -19,6 +19,7 @@ from ..config import Config
 from ..utils.logger import get_logger
 from ..utils.llm_client import LLMClient
 from ..utils.zep_paging import fetch_all_nodes, fetch_all_edges
+from .modeling_backend import get_llm_client
 
 logger = get_logger('mirofish.zep_tools')
 
@@ -433,9 +434,9 @@ class ZepToolsService:
     
     @property
     def llm(self) -> LLMClient:
-        """延迟初始化LLM客户端"""
+        """延迟初始化LLM客户端 — honours MODELING_BACKEND selector."""
         if self._llm_client is None:
-            self._llm_client = LLMClient()
+            self._llm_client = get_llm_client()
         return self._llm_client
     
     def _call_with_retry(self, func, operation_name: str, max_retries: int = None, fallback_on_error=True):

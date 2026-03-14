@@ -6,6 +6,7 @@
 import json
 from typing import Dict, Any, List, Optional
 from ..utils.llm_client import LLMClient
+from .modeling_backend import get_llm_client
 
 
 # 本体生成的系统提示词
@@ -162,7 +163,7 @@ class OntologyGenerator:
     """
     
     def __init__(self, llm_client: Optional[LLMClient] = None):
-        self.llm_client = llm_client or LLMClient()
+        self.llm_client = llm_client or get_llm_client()
     
     def generate(
         self,

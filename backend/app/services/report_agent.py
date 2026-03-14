@@ -21,6 +21,7 @@ from enum import Enum
 from ..config import Config
 from ..utils.llm_client import LLMClient
 from ..utils.logger import get_logger
+from .modeling_backend import get_llm_client
 from .zep_tools import (
     ZepToolsService, 
     SearchResult, 
@@ -916,7 +917,7 @@ class ReportAgent:
         self.simulation_id = simulation_id
         self.simulation_requirement = simulation_requirement
         
-        self.llm = llm_client or LLMClient()
+        self.llm = llm_client or get_llm_client()
         self.zep_tools = zep_tools or _make_tools_service(llm_client=self.llm)
         
         # 工具定义
