@@ -50,6 +50,23 @@ class Config:
     LLM_BASE_URL = os.environ.get('LLM_BASE_URL', 'https://api.openai.com/v1')
     LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'gpt-4o-mini')
 
+    # ===== Modeling Backend Selector =====
+    #
+    # Controls which backend MiroFish uses for all LLM modeling calls.
+    #
+    #   api_key  (default)
+    #       Uses LLM_API_KEY + LLM_BASE_URL directly.
+    #       Stable, production-ready.  Works with any OpenAI-compatible provider.
+    #
+    #   codex    (partial — see docs/modeling-backend.md)
+    #       Routes calls through an OpenAI/Codex OAuth token stored via
+    #       POST /api/auth/openai/credential.
+    #       Requires the user to log in with their OpenAI account first.
+    #       Full OAuth login flow is scaffolded but blocked on OpenAI publishing
+    #       a public OAuth App registration.
+    #
+    MODELING_BACKEND = os.environ.get('MODELING_BACKEND', 'api_key').strip().lower()
+
     # OAuth 配置（Mode B — 暂未完整实现，用于未来 OAuth 流程）
     OPENAI_CLIENT_ID = os.environ.get('OPENAI_CLIENT_ID')
     OPENAI_CLIENT_SECRET = os.environ.get('OPENAI_CLIENT_SECRET')
@@ -103,8 +120,20 @@ class Config:
     def validate(cls):
         """验证必要配置"""
         errors = []
-        if not cls.LLM_API_KEY:
-            errors.append("LLM_API_KEY 未配置")
+        if cls.MODELING_BACKEND == 'api_key' and not cls.LLM_API_KEY:
+            errors.append(
+                "LLM_API_KEY 未配置 (required when MODELING_BACKEND=api_key). "
+                "Alternatively set MODELING_BACKEND=codex and provide an OAuth token."
+            )
+        elif cls.MODELING_BACKEND == 'codex' and not cls.LLM_API_KEY:
+            # In codex mode, API key is not required — OAuth token is used instead.
+            # We only warn (not error) if neither is configured at startup.
+            import logging
+            logging.getLogger("mirofish.config").warning(
+                "MODELING_BACKEND=codex and LLM_API_KEY is not set. "
+                "Ensure an OAuth token has been stored via "
+                "POST /api/auth/openai/credential before making LLM calls."
+            )
         # Only require ZEP_API_KEY when running in Zep Cloud mode
         if cls.GRAPH_PROVIDER != 'local' and not cls.ZEP_API_KEY:
             errors.append(

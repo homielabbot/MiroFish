@@ -15,11 +15,12 @@ from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from openai import OpenAI
 from zep_cloud.client import Zep
 
 from ..config import Config
 from ..utils.logger import get_logger
+from ..utils.llm_client import LLMClient
+from .modeling_backend import get_llm_client
 from .zep_entity_reader import EntityNode, ZepEntityReader
 
 logger = get_logger('mirofish.oasis_profile')
@@ -185,17 +186,27 @@ class OasisProfileGenerator:
         zep_api_key: Optional[str] = None,
         graph_id: Optional[str] = None
     ):
-        self.api_key = api_key or Config.LLM_API_KEY
-        self.base_url = base_url or Config.LLM_BASE_URL
-        self.model_name = model_name or Config.LLM_MODEL_NAME
-        
-        if not self.api_key:
-            raise ValueError("LLM_API_KEY 未配置")
-        
-        self.client = OpenAI(
-            api_key=self.api_key,
-            base_url=self.base_url
-        )
+        # --- Modeling backend selector ---
+        # If explicit api_key/base_url/model_name were passed in, construct the
+        # LLMClient directly (backwards-compat).  Otherwise, use the global
+        # modeling backend (respects MODELING_BACKEND env var).
+        if api_key:
+            self._llm_client: LLMClient = LLMClient(
+                api_key=api_key,
+                base_url=base_url,
+                model=model_name,
+            )
+        else:
+            self._llm_client = get_llm_client()
+
+        # Expose compat attributes so call sites that reference
+        # self.api_key / self.base_url / self.model_name / self.client keep working.
+        self.api_key = self._llm_client.api_key
+        self.base_url = self._llm_client.base_url
+        self.model_name = self._llm_client.model
+        # self.client exposes the underlying openai.OpenAI instance for call sites
+        # that still call self.client.chat.completions.create(...) directly.
+        self.client = self._llm_client.client
         
         # Zep客户端用于检索丰富上下文
         self.zep_api_key = zep_api_key or Config.ZEP_API_KEY
