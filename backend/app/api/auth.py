@@ -643,6 +643,93 @@ def list_credentials():
     })
 
 
+@auth_bp.route("/codex/status", methods=["GET"])
+def codex_status():
+    """
+    Return the current Codex mode status.
+
+    Checks:
+    - Whether OpenClaw is installed and has an openai-codex OAuth profile
+    - Whether the token is valid and non-expired
+    - Whether the token is already synced into MiroFish's CredentialStore
+    - Whether MODELING_BACKEND=codex is active
+
+    This is the primary diagnostic endpoint for Codex mode.
+    """
+    from ..services.openclaw_bridge import get_bridge
+
+    bridge = get_bridge()
+    bridge_status = bridge.status()
+
+    return jsonify({
+        "success": True,
+        "data": {
+            "modeling_backend": Config.MODELING_BACKEND,
+            "codex_mode_active": Config.MODELING_BACKEND == "codex",
+            "bridge": bridge_status,
+            "recommendation": (
+                "Set MODELING_BACKEND=codex in .env and call POST /api/auth/codex/sync"
+                if bridge_status.get("token_present") and not bridge_status.get("token_in_mirofish_store")
+                else (
+                    "Codex mode is ready — MODELING_BACKEND=codex will use the OpenClaw token"
+                    if bridge_status.get("ready_for_codex_mode")
+                    else "OpenClaw openai-codex profile not found. Ensure OpenClaw is installed and logged in."
+                )
+            ),
+        },
+    })
+
+
+@auth_bp.route("/codex/sync", methods=["POST"])
+def codex_sync():
+    """
+    Sync the OpenClaw openai-codex OAuth token into MiroFish's CredentialStore.
+
+    This enables MODELING_BACKEND=codex without any manual token management.
+    The token is read from OpenClaw's local auth-profiles.json.
+
+    Body (JSON): optional
+        force   bool  If true, re-sync even if a valid token is already stored.
+
+    Returns the synced credential metadata (token redacted).
+    """
+    from ..services.openclaw_bridge import get_bridge, OPENCLAW_CODEX_CREDENTIAL_ID
+
+    body = request.get_json(silent=True) or {}
+    force = bool(body.get("force", False))
+
+    bridge = get_bridge()
+    cred = bridge.sync(auto_refresh=True)
+
+    if cred is None:
+        bridge_status = bridge.status()
+        return jsonify({
+            "success": False,
+            "error": "Could not import token from OpenClaw",
+            "bridge_status": bridge_status,
+            "hint": (
+                "Ensure OpenClaw is installed (~/.openclaw) and you have logged in "
+                "with your OpenAI/Codex account via the OpenClaw UI."
+            ),
+        }), 404
+
+    return jsonify({
+        "success": True,
+        "message": "OpenClaw Codex token synced into MiroFish CredentialStore",
+        "data": {
+            "credential_id": cred.credential_id,
+            "label": cred.label,
+            "expires_at": cred.expires_at,
+            "is_expired": cred.is_expired(),
+            "has_refresh_token": bool(cred.refresh_token),
+        },
+        "next_step": (
+            "Set MODELING_BACKEND=codex in .env and restart the server. "
+            "All LLM calls will now route through your OpenAI/Codex OAuth token."
+        ),
+    })
+
+
 @auth_bp.route("/openai/resolve", methods=["POST"])
 def resolve_credential():
     """

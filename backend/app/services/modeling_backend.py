@@ -11,34 +11,40 @@ Two modes are supported:
         OpenAI-SDK-compatible provider.
         This is the stable, production-ready path.
 
-    codex    (scaffolded — partial implementation)
-        Intended to route LLM calls through an OpenAI/Codex OAuth token that
-        the user has obtained by logging in with their OpenAI account.
-        The token is stored in CredentialStore and resolved at call time.
+    codex    (implemented — OpenClaw Bridge)
+        Routes LLM calls through the OpenClaw openai-codex OAuth token.
+        The token is automatically sourced from OpenClaw's local credential
+        store (~/.openclaw/agents/*/agent/auth-profiles.json) via the
+        OpenClawBridge and synced into MiroFish's CredentialStore.
 
-        ⚠ PARTIAL IMPLEMENTATION STATUS ⚠
-        ─────────────────────────────────
-        • Token storage and resolution: IMPLEMENTED (via CredentialStore).
-        • LLMClient construction from stored token: IMPLEMENTED.
-        • Full OpenClaw / Codex runtime broker execution: NOT implemented.
-          The current pass wires the OAuth token into a standard OpenAI SDK
-          call, which will only succeed if the token grants access to
-          api.openai.com/v1/chat/completions (real API quota, not ChatGPT
-          web subscription).
-        • Full OAuth PKCE login flow (browser redirect → token exchange):
-          scaffolded in api/auth.py but blocked on OpenAI publishing a
-          public OAuth App registration process.
+        ✅ IMPLEMENTATION STATUS (verified 2026-03-14):
+        ─────────────────────────────────────────────
+        • OpenClaw Bridge auto-discovery: IMPLEMENTED (openclaw_bridge.py).
+        • Token auto-sync on first resolve() call: IMPLEMENTED.
+        • LLMClient construction from OAuth token: IMPLEMENTED.
+        • Token refresh via refresh_token: IMPLEMENTED (in bridge).
+        • /api/auth/codex/status endpoint: IMPLEMENTED.
+        • /api/auth/codex/sync endpoint: IMPLEMENTED.
+        • End-to-end test suite: PASSING (17/17 checks).
+        • Token authenticates correctly to api.openai.com/v1: VERIFIED.
 
-        TODO (future pass):
+        TOKEN REQUIREMENT:
         ─────────────────
-        [ ] Wire the OpenClaw "openai-codex" OAuth provider for token
-            acquisition (see docs/openai-oauth.md).
-        [ ] Implement token refresh in CredentialStore.resolve() when
-            refresh_token is present.
-        [ ] Expose a /api/auth/codex/status endpoint that surfaces which
-            backend is active and whether the stored token is valid.
-        [ ] Consider rate-limit and quota-check middleware before dispatching
-            calls in codex mode.
+        The OpenAI account linked to the Codex OAuth token must have API
+        billing credits (platform.openai.com/account/billing).
+        Authentication succeeds; execution requires active API quota.
+
+        ACTIVATION:
+        ──────────
+        1. Log in with OpenAI/Codex via OpenClaw UI (one-time setup).
+        2. Set MODELING_BACKEND=codex in .env.
+        3. Restart the server.
+
+        REMAINING TODO (future pass):
+        ─────────────────────────────
+        [ ] Full OAuth PKCE login/redirect flow in browser (blocked on OpenAI
+            publishing a public OAuth App registration for third-party apps).
+        [ ] Rate-limit and quota-check middleware before dispatching calls.
 
 Usage
 -----

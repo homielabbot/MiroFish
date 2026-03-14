@@ -291,6 +291,19 @@ class CredentialStore:
         if prefer_oauth:
             all_creds = cls.list_all()
             valid = [c for c in all_creds if not c.is_expired()]
+            if not valid:
+                # No valid OAuth token in store — try to auto-sync from OpenClaw
+                try:
+                    from .openclaw_bridge import auto_sync_if_needed
+                    synced = auto_sync_if_needed()
+                    if synced:
+                        all_creds = cls.list_all()
+                        valid = [c for c in all_creds if not c.is_expired()]
+                        logger.info(
+                            "[CredentialStore] Auto-synced token from OpenClaw bridge"
+                        )
+                except Exception as exc:
+                    logger.debug(f"[CredentialStore] OpenClaw bridge sync failed: {exc}")
             if valid:
                 # Pick most recently updated
                 best = max(valid, key=lambda c: c.updated_at)

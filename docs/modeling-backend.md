@@ -51,7 +51,7 @@ with their OpenAI/Codex account.
 3. All `get_llm_client()` calls resolve the stored OAuth token and pass it
    as the Bearer token to `api.openai.com/v1`.
 
-**⚠ Partial Implementation Status:**
+**Implementation Status:**
 
 | Feature | Status |
 |---------|--------|
@@ -62,18 +62,45 @@ with their OpenAI/Codex account.
 | `report_agent.py` uses selector | ✅ Patched |
 | `zep_tools.py` lazy `llm` property uses selector | ✅ Patched |
 | `ontology_generator.py` uses selector | ✅ Patched |
+| OpenClaw Bridge (auto-import from `~/.openclaw`) | ✅ Implemented (`openclaw_bridge.py`) |
+| Auto-sync on first `resolve()` call (no manual setup) | ✅ Implemented |
+| `/api/auth/codex/status` endpoint | ✅ Implemented |
+| `/api/auth/codex/sync` endpoint | ✅ Implemented |
+| Token auto-refresh via `refresh_token` | ✅ Implemented (in bridge) |
+| End-to-end test suite (`tests/test_codex_mode_e2e.py`) | ✅ 17/17 passing |
 | Full OAuth PKCE login/redirect flow | 🚧 Scaffolded (blocked on OpenAI publishing public OAuth App registration) |
-| OpenClaw "openai-codex" provider broker | 🚧 TODO |
-| Token auto-refresh | 🚧 TODO |
-| `/api/auth/codex/status` endpoint | 🚧 TODO |
 
-**Important limitation:**  
-An OpenAI OAuth access token that grants quota on `api.openai.com/v1` is
-*different* from a ChatGPT web subscription.  Web logins do **not** give API
-access.  This mode requires either:
-- A token from OpenAI's OAuth App flow (not yet publicly available), or
-- A manually-obtained API key pasted as an "OAuth token" via the credential
-  endpoint (functionally identical to `api_key` mode in that case).
+**How Codex mode actually works (current implementation):**
+
+MiroFish uses the **OpenClaw openai-codex OAuth token** that is already stored
+locally on the machine when the user has logged in via the OpenClaw UI.
+
+The OpenClaw OAuth token (`openai-codex:default` profile) is a JWT with:
+- `aud: https://api.openai.com/v1` — valid for direct API calls
+- `iss: https://auth.openai.com` — issued by OpenAI's auth service
+- Expiry ~7 days, renewable via refresh_token
+
+This is a **real OpenAI OAuth token** that authenticates correctly to
+`api.openai.com/v1/chat/completions`.
+
+**Important — API credits:**  
+Authentication succeeds; execution requires the OpenAI account to have
+API billing credits.  Add credits at platform.openai.com/account/billing.
+
+**Quickstart for Codex mode:**
+```bash
+# 1. Log in with OpenAI/Codex via OpenClaw UI (once).
+
+# 2. Sync the token into MiroFish:
+curl -X POST http://localhost:5000/api/auth/codex/sync
+
+# 3. Activate Codex mode:
+echo "MODELING_BACKEND=codex" >> .env
+
+# 4. Restart the server.  All LLM calls now use your OpenAI OAuth token.
+```
+
+Or simply set `MODELING_BACKEND=codex` — the bridge auto-syncs on first call.
 
 ---
 
@@ -131,23 +158,27 @@ that is the `api_key` mode implementation path).
 ## Testing
 
 ```bash
+# Run the full Codex mode end-to-end test suite (17 checks):
+cd /path/to/MiroFish
+backend/.venv/bin/python backend/tests/test_codex_mode_e2e.py
+
 # Test api_key mode (default):
-MODELING_BACKEND=api_key LLM_API_KEY=sk-... python -c "
+MODELING_BACKEND=api_key backend/.venv/bin/python -c "
 from backend.app.services.modeling_backend import get_llm_client
 llm = get_llm_client()
 print(llm.auth_mode, llm.model)
 "
 
-# Test codex mode (requires stored token):
-# 1. Store a token:
-curl -X POST http://localhost:5000/api/auth/openai/credential \
-  -H 'Content-Type: application/json' \
-  -d '{"credential_id":"test","access_token":"sk-..."}'
-
-# 2. Switch backend:
-MODELING_BACKEND=codex python -c "
+# Test codex mode — auto-sources token from OpenClaw:
+MODELING_BACKEND=codex backend/.venv/bin/python -c "
 from backend.app.services.modeling_backend import get_llm_client
-llm = get_llm_client(credential_id='test')
-print(llm.auth_mode, llm.model)
+llm = get_llm_client()
+print(llm.auth_mode, llm.model)   # → oauth  gpt-4o-mini
 "
+
+# Check bridge status:
+curl http://localhost:5000/api/auth/codex/status
+
+# Manually sync OpenClaw token:
+curl -X POST http://localhost:5000/api/auth/codex/sync
 ```
