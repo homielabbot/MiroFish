@@ -49,6 +49,9 @@ class Config:
     LLM_API_KEY = os.environ.get('LLM_API_KEY')
     LLM_BASE_URL = os.environ.get('LLM_BASE_URL', 'https://api.openai.com/v1')
     LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'gpt-4o-mini')
+    # Codex/OpenAI OAuth-backed model default. Keep separate from API-key mode so
+    # Codex mode doesn't accidentally inherit a cheap API-key-era model like 4o-mini.
+    CODEX_MODEL_NAME = os.environ.get('CODEX_MODEL_NAME', 'gpt-5.4')
 
     # ===== Modeling Backend Selector =====
     #

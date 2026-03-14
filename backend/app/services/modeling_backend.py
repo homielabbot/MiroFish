@@ -11,28 +11,30 @@ Two modes are supported:
         OpenAI-SDK-compatible provider.
         This is the stable, production-ready path.
 
-    codex    (implemented — OpenClaw Bridge)
-        Routes LLM calls through the OpenClaw openai-codex OAuth token.
-        The token is automatically sourced from OpenClaw's local credential
-        store (~/.openclaw/agents/*/agent/auth-profiles.json) via the
-        OpenClawBridge and synced into MiroFish's CredentialStore.
+    codex    (implemented — OpenClaw Bridge + CodexClient)
+        Routes LLM calls through the OpenClaw openai-codex OAuth token,
+        using the correct ChatGPT backend endpoint.
 
         ✅ IMPLEMENTATION STATUS (verified 2026-03-14):
         ─────────────────────────────────────────────
         • OpenClaw Bridge auto-discovery: IMPLEMENTED (openclaw_bridge.py).
         • Token auto-sync on first resolve() call: IMPLEMENTED.
-        • LLMClient construction from OAuth token: IMPLEMENTED.
+        • CodexClient with correct endpoint: IMPLEMENTED (codex_client.py).
+          ↳ Endpoint: https://chatgpt.com/backend-api/codex/responses
+          ↳ Protocol: OpenAI Responses API (SSE stream)
+          ↳ Auth:     Bearer token + chatgpt-account-id (JWT-extracted)
         • Token refresh via refresh_token: IMPLEMENTED (in bridge).
         • /api/auth/codex/status endpoint: IMPLEMENTED.
         • /api/auth/codex/sync endpoint: IMPLEMENTED.
-        • End-to-end test suite: PASSING (17/17 checks).
-        • Token authenticates correctly to api.openai.com/v1: VERIFIED.
 
-        TOKEN REQUIREMENT:
-        ─────────────────
-        The OpenAI account linked to the Codex OAuth token must have API
-        billing credits (platform.openai.com/account/billing).
-        Authentication succeeds; execution requires active API quota.
+        WHY NOT api.openai.com/v1 (the old approach):
+        ──────────────────────────────────────────────
+        The Codex OAuth token is a ChatGPT backend session token, NOT an
+        OpenAI API platform credential.  Using it against api.openai.com/v1
+        always returns ``insufficient_quota`` because that endpoint requires
+        paid API billing credits, not ChatGPT OAuth.  The correct target is
+        chatgpt.com/backend-api/codex/responses (verified from OpenClaw
+        source: @mariozechner/pi-ai/dist/providers/openai-codex-responses.js).
 
         ACTIVATION:
         ──────────
@@ -45,14 +47,19 @@ Two modes are supported:
         [ ] Full OAuth PKCE login/redirect flow in browser (blocked on OpenAI
             publishing a public OAuth App registration for third-party apps).
         [ ] Rate-limit and quota-check middleware before dispatching calls.
+        [ ] Adapt chat_json to send structured output instructions via
+            system prompt (Responses API does not support response_format).
 
 Usage
 -----
-    # Get an LLMClient for the currently configured backend:
+    # Get a client for the currently configured backend:
     from app.services.modeling_backend import get_llm_client
 
     llm = get_llm_client()                   # uses MODELING_BACKEND env var
     llm = get_llm_client(credential_id="u1") # resolve codex token for user u1
+
+    # codex mode returns a CodexClient (same .chat() / .chat_json() interface)
+    # api_key mode returns an LLMClient
 
     # Or use the selector explicitly:
     backend = ModelingBackendSelector.get()
@@ -66,6 +73,7 @@ import logging
 from typing import Optional
 
 from ..config import Config
+from ..utils.codex_client import CodexClient
 from ..utils.llm_client import LLMClient
 from .llm_credential_store import CredentialStore
 
@@ -126,19 +134,27 @@ class ModelingBackend:
 
         if resolved.mode == "oauth":
             logger.info(
-                f"[ModelingBackend] codex mode — using OAuth credential "
-                f"{resolved.credential_id!r}"
+                f"[ModelingBackend] codex mode — using CodexClient "
+                f"(credential={resolved.credential_id!r}, "
+                f"endpoint=chatgpt.com/backend-api/codex/responses)"
+            )
+            # Use CodexClient: the Codex OAuth token targets the ChatGPT
+            # backend endpoint, NOT api.openai.com/v1.  Sending the token to
+            # api.openai.com/v1 always fails with insufficient_quota because
+            # it is a ChatGPT session token, not an API platform credential.
+            return CodexClient(
+                access_token=resolved.api_key,
+                model=resolved.model or Config.CODEX_MODEL_NAME,
             )
         else:
             # No valid OAuth token found; fell back to api_key
             logger.warning(
                 "[ModelingBackend] codex mode requested but no valid OAuth "
-                "token found. Falling back to api_key mode. "
+                "token found. Falling back to api_key mode via LLMClient. "
                 "Store a Codex/OpenAI OAuth token via "
                 "POST /api/auth/openai/credential."
             )
-
-        return LLMClient.from_resolved(resolved)
+            return LLMClient.from_resolved(resolved)
 
     def __repr__(self) -> str:
         return f"ModelingBackend(mode={self.mode!r})"

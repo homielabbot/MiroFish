@@ -282,9 +282,11 @@ class CredentialStore:
                 return ResolvedCredential(
                     mode="oauth",
                     api_key=cred.access_token,
-                    # OAuth tokens talk to the real OpenAI API endpoint
+                    # OAuth tokens talk to the real OpenAI API endpoint.
+                    # Use a Codex-specific model default instead of inheriting
+                    # API-key mode's model (often gpt-4o-mini).
                     base_url="https://api.openai.com/v1",
-                    model=Config.LLM_MODEL_NAME,
+                    model=Config.CODEX_MODEL_NAME,
                     credential_id=cred.credential_id,
                 )
 
@@ -314,7 +316,7 @@ class CredentialStore:
                     mode="oauth",
                     api_key=best.access_token,
                     base_url="https://api.openai.com/v1",
-                    model=Config.LLM_MODEL_NAME,
+                    model=Config.CODEX_MODEL_NAME,
                     credential_id=best.credential_id,
                 )
 
