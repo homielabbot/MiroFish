@@ -28,6 +28,20 @@ from .zep_tools import (
     PanoramaResult,
     InterviewResult
 )
+from ..config import Config as _Config
+
+
+def _make_tools_service(llm_client=None):
+    """
+    Factory: return the appropriate graph-search tools service.
+
+    Returns LocalToolsService when GRAPH_PROVIDER=local (no ZEP_API_KEY
+    required), and the regular ZepToolsService otherwise.
+    """
+    if _Config.GRAPH_PROVIDER == "local":
+        from .local_tools_service import LocalToolsService
+        return LocalToolsService(llm_client=llm_client)
+    return ZepToolsService(llm_client=llm_client)
 
 logger = get_logger('mirofish.report_agent')
 
@@ -903,7 +917,7 @@ class ReportAgent:
         self.simulation_requirement = simulation_requirement
         
         self.llm = llm_client or LLMClient()
-        self.zep_tools = zep_tools or ZepToolsService()
+        self.zep_tools = zep_tools or _make_tools_service(llm_client=self.llm)
         
         # 工具定义
         self.tools = self._define_tools()
