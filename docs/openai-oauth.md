@@ -11,16 +11,38 @@ coexist in the same deployment:
 | **Best for** | Background jobs, batch report generation | Interactive user-scoped calls |
 | **Quota** | Shared API-key quota / billing | Per-user OpenAI account quota |
 | **Credential type** | Static API key (`LLM_API_KEY`) | OAuth access token (+ optional refresh token) |
-| **ChatGPT web login?** | ❌ Not related | ⚠️ Not the same thing (see note below) |
-
-> ⚠️ **Important**: "Sign in with OpenAI" (ChatGPT web login) does **not**
-> grant API call quota.  OpenAI's OAuth flow for API access is a separate
-> product/process from ChatGPT account login.  The two modes described here
-> remain separate credential namespaces with separate billing.
+| **Works today?** | ✅ Yes | ⚠️ Partial — see provider limitation below |
 
 ---
 
-## Mode A — API Key (default)
+## ⚠️ Provider Limitation (as of 2025-03)
+
+> **OpenAI does not provide a public OAuth 2.0 Authorization Code flow for
+> API access.**
+
+Specifically:
+
+- OpenAI's API uses **API keys only** for `api.openai.com/v1` calls.
+- The "Sign in with ChatGPT" OAuth flow (ChatGPT Apps SDK / MCP connectors)
+  exists for **ChatGPT plugin/action integration** — it does NOT grant tokens
+  that work against the completion API.
+- There is no publicly documented `https://auth.openai.com/oauth/authorize`
+  endpoint for general third-party developer apps.
+- OpenAI has not (as of 2025-03) published an OAuth App registration process
+  for third-party applications.
+
+**What this means for MiroFish:**
+
+- `/api/auth/openai/login` and `/api/auth/openai/callback` are **fully
+  implemented** with correct PKCE mechanics but will return HTTP 501 until
+  `OPENAI_CLIENT_ID` and `OPENAI_CLIENT_SECRET` are set.
+- All token CRUD endpoints (credential store, resolve, etc.) work today.
+- The 501 response body includes `provider_limitation` with a machine-readable
+  explanation and a list of what's missing.
+
+---
+
+## Mode A — API Key (default, recommended)
 
 Set in `.env`:
 
@@ -46,26 +68,40 @@ OAuth credentials are stored per-user in
 service.  Tokens are currently **not encrypted at rest** — suitable for local
 or trusted-server deployments only.
 
-### Current capabilities (implemented)
+### What is implemented
 
-- `CredentialStore.upsert(OAuthCredential(…))` — persist a token
-- `CredentialStore.get(credential_id)` — retrieve
-- `CredentialStore.resolve(credential_id, prefer_oauth)` — pick the right credential
-- `LLMClient.from_resolved(resolved)` — build a client from a resolved credential
-- REST endpoints at `/api/auth/openai/*` (see below)
+| Component | Status | Notes |
+|---|---|---|
+| `CredentialStore` CRUD | ✅ Working | upsert / get / delete / list |
+| `CredentialStore.resolve()` | ✅ Working | picks api_key or oauth mode |
+| `OAuthStateStore` (PKCE) | ✅ Implemented | in-memory, TTL-bounded state |
+| `PKCEHelper` (RFC 7636 S256) | ✅ Implemented | code_verifier + code_challenge |
+| `GET /api/auth/openai/login` | ⚠️ Ready / Blocked | returns 501 — needs provider |
+| `GET /api/auth/openai/callback` | ⚠️ Ready / Blocked | returns 501 — needs provider |
+| `POST /api/auth/openai/token/refresh` | ⚠️ Ready / Blocked | returns 501 — needs provider |
+| Manual credential POST | ✅ Working | bypass OAuth; paste token directly |
 
 ### REST API
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/auth/openai/status` | Show which auth modes are active |
-| `POST` | `/api/auth/openai/credential` | Store/update an OAuth credential |
+| `GET` | `/api/auth/openai/login` | Start OAuth PKCE flow (501 until provider configured) |
+| `GET` | `/api/auth/openai/callback` | OAuth code exchange (501 until provider configured) |
+| `POST` | `/api/auth/openai/token/refresh` | Refresh an expired OAuth token (501 until provider configured) |
+| `POST` | `/api/auth/openai/credential` | Store/update an OAuth credential manually |
 | `GET` | `/api/auth/openai/credential/<id>` | Get credential metadata (token redacted) |
 | `DELETE` | `/api/auth/openai/credential/<id>` | Remove a credential |
 | `GET` | `/api/auth/openai/credentials` | List all credentials |
 | `POST` | `/api/auth/openai/resolve` | Debug: show which credential would be used |
 
-#### Example: manually store an OAuth access token
+#### Example: check status (always works)
+
+```bash
+curl http://localhost:5000/api/auth/openai/status
+```
+
+#### Example: manually store an OAuth access token (always works)
 
 ```bash
 curl -X POST http://localhost:5000/api/auth/openai/credential \
@@ -78,10 +114,11 @@ curl -X POST http://localhost:5000/api/auth/openai/credential \
   }'
 ```
 
-#### Example: check status
+#### Example: start OAuth login (returns 501 until provider configured)
 
 ```bash
-curl http://localhost:5000/api/auth/openai/status
+curl -i "http://localhost:5000/api/auth/openai/login?user_id=alice"
+# → HTTP 501 with { "provider_limitation": { "status": "NOT_AVAILABLE", ... } }
 ```
 
 ---
@@ -107,91 +144,94 @@ response = client.chat([{"role": "user", "content": "Hello"}])
 
 ---
 
-## What remains for a full OAuth UX flow
+## What's needed to enable the full OAuth login flow
 
-The following pieces are **not yet implemented**:
+### Step 1: OpenAI OAuth App registration
 
-### 1. OpenAI OAuth App registration
-
-OpenAI's API-level OAuth is currently restricted / in early access.  Steps when
-available:
+OpenAI's API-level OAuth is **not publicly available** as of 2025-03.  When it
+becomes available, the steps will be:
 
 1. Register an OAuth App in the OpenAI developer console.
-2. Get `client_id` and `client_secret`.
-3. Set `OPENAI_CLIENT_ID`, `OPENAI_CLIENT_SECRET`, `OPENAI_REDIRECT_URI` in `.env`.
+2. Obtain a `client_id` and `client_secret`.
+3. Register your callback URL (default: `http://localhost:5000/api/auth/openai/callback`).
 
-### 2. Login redirect endpoint
+### Step 2: Configure environment variables
 
-```
-GET /api/auth/openai/login?user_id=<id>&redirect_after=<url>
-```
-
-Should:
-- Generate a PKCE `code_verifier` + `code_challenge`
-- Store `code_verifier` in a server-side session keyed by `state`
-- Redirect to:
-  ```
-  https://openai.com/oauth/authorize
-    ?client_id=OPENAI_CLIENT_ID
-    &response_type=code
-    &redirect_uri=OPENAI_REDIRECT_URI
-    &scope=openai.model.request
-    &state=<signed_state>
-    &code_challenge=<challenge>
-    &code_challenge_method=S256
-  ```
-
-### 3. OAuth callback endpoint
-
-```
-GET /api/auth/openai/callback?code=<code>&state=<state>
+```env
+OPENAI_CLIENT_ID=your-client-id
+OPENAI_CLIENT_SECRET=your-client-secret
+OPENAI_REDIRECT_URI=http://your-server/api/auth/openai/callback
 ```
 
-Should:
-- Verify `state` (CSRF)
-- Retrieve `code_verifier` from session
-- Exchange `code` for tokens:
-  ```
-  POST https://openai.com/oauth/token
-    grant_type=authorization_code
-    code=<code>
-    redirect_uri=OPENAI_REDIRECT_URI
-    code_verifier=<code_verifier>
-    client_id=OPENAI_CLIENT_ID
-    client_secret=OPENAI_CLIENT_SECRET
-  ```
-- Parse `access_token`, `refresh_token`, `expires_in`
-- Call `CredentialStore.upsert(OAuthCredential(…))`
-- Redirect user back to frontend
+Once these are set, `/api/auth/openai/login` and `/api/auth/openai/callback`
+will work immediately — **no code changes needed**.
 
-### 4. Token refresh
+### Step 3: Confirm endpoint URLs
 
-When `CredentialStore.resolve()` returns a credential where `is_expired()` is
-`True`, a refresh should be triggered:
+The placeholder endpoints used in the implementation are:
 
 ```
-POST https://openai.com/oauth/token
-  grant_type=refresh_token
-  refresh_token=<refresh_token>
-  client_id=OPENAI_CLIENT_ID
-  client_secret=OPENAI_CLIENT_SECRET
+Authorization: https://auth.openai.com/oauth/authorize
+Token:         https://auth.openai.com/oauth/token
+Scope:         openai.api
 ```
 
-Auto-refresh hook should live in `CredentialStore.resolve()` or a dedicated
-`CredentialRefresher` service.
+These should be updated in `backend/app/api/auth.py` (`OPENAI_AUTH_URL`,
+`OPENAI_TOKEN_URL`, `OPENAI_DEFAULT_SCOPE`) once OpenAI publishes official docs.
 
-### 5. Frontend UI
+---
 
-- "Connect OpenAI Account" button → calls `/api/auth/openai/login`
-- Auth status indicator in settings page
-- Fallback message when API key quota is exhausted and no OAuth token is available
+## PKCE Flow Diagram (when provider is configured)
 
-### 6. Security hardening
+```
+User                  MiroFish Backend                 OpenAI
+ │                          │                              │
+ │  GET /auth/openai/login  │                              │
+ │─────────────────────────▶│                              │
+ │                          │ 1. generate state (CSRF)     │
+ │                          │ 2. generate code_verifier    │
+ │                          │ 3. compute code_challenge    │
+ │                          │    = BASE64URL(SHA256(cv))   │
+ │                          │ 4. store {state, cv} in mem  │
+ │  HTTP 302 redirect       │                              │
+ │◀─────────────────────────│                              │
+ │                          │                              │
+ │  GET /oauth/authorize    │                              │
+ │  ?client_id=...          │                              │
+ │  &code_challenge=...     │                              │
+ │  &state=...              │                              │
+ │─────────────────────────────────────────────────────────▶
+ │                                                         │
+ │   User logs in / consents                               │
+ │◀─────────────────────────────────────────────────────────
+ │  GET /api/auth/openai/callback                          │
+ │  ?code=AUTH_CODE&state=STATE                            │
+ │─────────────────────────▶│                              │
+ │                          │ 5. validate state (CSRF OK)  │
+ │                          │ 6. pop {cv} from state store │
+ │                          │ 7. POST /oauth/token         │
+ │                          │    code + cv + client_creds  │
+ │                          │─────────────────────────────▶│
+ │                          │     access_token + refresh   │
+ │                          │◀─────────────────────────────│
+ │                          │ 8. CredentialStore.upsert()  │
+ │  200 OK / redirect       │                              │
+ │◀─────────────────────────│                              │
+```
 
-- Encrypt tokens at rest in `oauth_tokens.json`
-- Move to a proper database (SQLite/Postgres) for multi-user deployments
-- Session-scoped state tokens with short TTL for CSRF protection
-- Scope the `prefer_oauth` logic to actual user sessions (not global)
+---
+
+## Security notes
+
+- **Tokens are stored in plaintext JSON** on disk.  Production deployments
+  must encrypt at rest (AES-256 or similar).
+- **PKCE state tokens are in-memory only** (TTL: 10 minutes).  Server restarts
+  will clear pending flows.
+- **State validation is single-use** — replay attacks return HTTP 400.
+- **Open-redirect protection**: `redirect_after` must be on the same origin as
+  the server.
+- `prefer_oauth` in `CredentialStore.resolve()` is currently global (not
+  scoped to a user session); tighten this for multi-user deployments.
 
 ---
 
@@ -219,14 +259,18 @@ Auto-refresh hook should live in `CredentialStore.resolve()` or a dedicated
 │                                                                │
 │  ┌──────────────────────────────────────────────────────────┐  │
 │  │  /api/auth/openai/*   (auth.py blueprint)                │  │
-│  │  status | credential CRUD | resolve (debug)              │  │
 │  │                                                          │  │
-│  │  TODO: /login (redirect) | /callback (token exchange)   │  │
+│  │  ✅ status | credential CRUD | resolve (debug)           │  │
+│  │  ⚠️  login (PKCE) | callback (token exchange)           │  │
+│  │       → returns 501 until provider configured            │  │
+│  │                                                          │  │
+│  │  OAuthStateStore  ← PKCE state (in-memory, TTL 10m)     │  │
+│  │  PKCEHelper       ← S256 code_verifier / code_challenge  │  │
 │  └──────────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────┘
 
 Mode A:  .env ──▶ Config.LLM_API_KEY ──▶ CredentialStore.resolve()
-Mode B:  User token ──▶ POST /api/auth/openai/credential
-                    ──▶ CredentialStore.upsert()
-                    ──▶ CredentialStore.resolve(credential_id=...)
+Mode B:  /login ──▶ OAuthStateStore.create() ──▶ redirect to OpenAI
+         OpenAI ──▶ /callback ──▶ token exchange ──▶ CredentialStore.upsert()
+         OR: manual POST /api/auth/openai/credential ──▶ CredentialStore.upsert()
 ```
