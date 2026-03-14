@@ -255,7 +255,6 @@ class GraphitiGraphProvider(GraphProvider):
 
         for i, chunk in enumerate(chunks):
             ep_name = f"{graph_id}_chunk_{i:04d}"
-            ep_uuid_val = uuid.uuid4().hex
 
             if progress_callback:
                 progress_callback(
@@ -264,7 +263,7 @@ class GraphitiGraphProvider(GraphProvider):
                 )
 
             try:
-                _run_async(
+                result = _run_async(
                     client.add_episode(
                         name=ep_name,
                         episode_body=chunk,
@@ -272,10 +271,14 @@ class GraphitiGraphProvider(GraphProvider):
                         reference_time=datetime.now(),
                         source=EpisodeType.text,
                         group_id=graph_id,
-                        uuid=ep_uuid_val,
+                        # NOTE: do NOT pass uuid= here; in newer graphiti-core the
+                        # uuid param means "look up existing episode" and will raise
+                        # NodeNotFoundError if the episode doesn't yet exist.
                         entity_types=entity_types,
                     )
                 )
+                # AddEpisodeResults carries the episode node; grab its uuid
+                ep_uuid_val = str(getattr(getattr(result, "episode", None), "uuid", None) or "")
                 episode_ids.append(ep_uuid_val)
                 logger.debug(f"Added episode {ep_name} ({len(chunk)} chars)")
             except Exception as exc:
@@ -302,77 +305,155 @@ class GraphitiGraphProvider(GraphProvider):
             progress_callback("Local processing complete (synchronous)", 1.0)
 
     # ------------------------------------------------------------------
+    # Sync Neo4j driver (for read operations — avoids async event-loop issues)
+    # ------------------------------------------------------------------
+
+    def _get_sync_driver(self):
+        """
+        Return a synchronous neo4j.GraphDatabase driver.
+
+        Using the sync driver for read operations completely sidesteps the
+        "Future attached to a different loop" / "cannot reuse already awaited
+        coroutine" errors that occur when the async Graphiti driver is called
+        from background threads (e.g. prepare_simulation's run_prepare thread).
+        The sync driver is thread-safe and can be used from any thread without
+        an event loop.
+        """
+        if not hasattr(self, "_sync_driver") or self._sync_driver is None:
+            from neo4j import GraphDatabase as _SyncGraphDatabase
+            self._sync_driver = _SyncGraphDatabase.driver(
+                self._neo4j_uri,
+                auth=(self._neo4j_user, self._neo4j_password),
+            )
+            logger.debug(
+                f"Sync Neo4j driver initialised — {self._neo4j_uri}"
+            )
+        return self._sync_driver
+
+    # ------------------------------------------------------------------
     # Graph read
     # ------------------------------------------------------------------
 
     def get_all_nodes(self, graph_id: str) -> List[Dict[str, Any]]:
-        """Fetch entity nodes for this graph_id (group_id) from Neo4j."""
-        from graphiti_core.nodes import EntityNode
+        """
+        Fetch entity nodes for this graph_id (group_id) from Neo4j.
 
-        client = self._get_client()
+        Uses the synchronous neo4j driver so it is safe to call from any
+        thread regardless of whether an asyncio event loop is running.
+        """
+        # Ensure the client (and Neo4j schema) is ready before reading
+        self._get_client()
 
-        async def _fetch():
-            return await EntityNode.get_by_group_ids(
-                client.driver, [graph_id], limit=2000
-            )
-
+        query = """
+            MATCH (n:Entity)
+            WHERE n.group_id = $group_id
+            RETURN
+                n.uuid       AS uuid,
+                n.name       AS name,
+                n.group_id   AS group_id,
+                n.created_at AS created_at,
+                n.summary    AS summary,
+                labels(n)    AS labels,
+                properties(n) AS attributes
+            ORDER BY n.uuid DESC
+            LIMIT 2000
+        """
         try:
-            nodes = _run_async(_fetch())
+            drv = self._get_sync_driver()
+            with drv.session() as session:
+                records = session.run(query, group_id=graph_id).data()
         except Exception as exc:
             logger.error(f"get_all_nodes failed for {graph_id}: {exc}")
             return []
 
         result = []
-        for n in nodes:
+        INTERNAL_PROPS = {"uuid", "name", "group_id", "created_at", "summary",
+                          "name_embedding"}
+        for rec in records:
+            raw_labels = rec.get("labels") or []
+            raw_attrs = dict(rec.get("attributes") or {})
+            # Strip internal Graphiti properties from attributes
+            clean_attrs = {
+                k: v for k, v in raw_attrs.items()
+                if k not in INTERNAL_PROPS
+            }
             result.append(
                 {
-                    "uuid": str(n.uuid),
-                    "name": n.name or "",
-                    "labels": list(getattr(n, "labels", [])),
-                    "summary": getattr(n, "summary", "") or "",
-                    "attributes": dict(getattr(n, "attributes", {}) or {}),
+                    "uuid": str(rec.get("uuid") or ""),
+                    "name": rec.get("name") or "",
+                    "labels": list(raw_labels),
+                    "summary": rec.get("summary") or "",
+                    "attributes": clean_attrs,
                     "created_at": (
-                        str(n.created_at) if getattr(n, "created_at", None) else None
+                        str(rec["created_at"]) if rec.get("created_at") else None
                     ),
                 }
             )
         return result
 
     def get_all_edges(self, graph_id: str) -> List[Dict[str, Any]]:
-        """Fetch entity edges for this graph_id (group_id) from Neo4j."""
-        from graphiti_core.edges import EntityEdge
+        """
+        Fetch entity edges for this graph_id (group_id) from Neo4j.
 
-        client = self._get_client()
+        Uses the synchronous neo4j driver so it is safe to call from any
+        thread regardless of whether an asyncio event loop is running.
+        """
+        # Ensure the client (and Neo4j schema) is ready before reading
+        self._get_client()
 
-        async def _fetch():
-            return await EntityEdge.get_by_group_ids(
-                client.driver, [graph_id], limit=5000
-            )
-
+        query = """
+            MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
+            WHERE e.group_id = $group_id
+            RETURN
+                e.uuid           AS uuid,
+                n.uuid           AS source_node_uuid,
+                m.uuid           AS target_node_uuid,
+                e.group_id       AS group_id,
+                e.created_at     AS created_at,
+                e.name           AS name,
+                e.fact           AS fact,
+                e.episodes       AS episodes,
+                e.expired_at     AS expired_at,
+                e.valid_at       AS valid_at,
+                e.invalid_at     AS invalid_at,
+                properties(e)    AS attributes
+            ORDER BY e.uuid DESC
+            LIMIT 5000
+        """
         try:
-            edges = _run_async(_fetch())
+            drv = self._get_sync_driver()
+            with drv.session() as session:
+                records = session.run(query, group_id=graph_id).data()
         except Exception as exc:
             logger.error(f"get_all_edges failed for {graph_id}: {exc}")
             return []
 
         result = []
-        for e in edges:
+        INTERNAL_PROPS = {"uuid", "group_id", "created_at", "name", "fact",
+                          "episodes", "expired_at", "valid_at", "invalid_at",
+                          "fact_embedding"}
+        for rec in records:
+            raw_attrs = dict(rec.get("attributes") or {})
+            clean_attrs = {
+                k: v for k, v in raw_attrs.items()
+                if k not in INTERNAL_PROPS
+            }
             result.append(
                 {
-                    "uuid": str(e.uuid),
-                    "name": e.name or "",
-                    "fact": getattr(e, "fact", "") or "",
-                    "source_node_uuid": str(getattr(e, "source_node_uuid", "") or ""),
-                    "target_node_uuid": str(getattr(e, "target_node_uuid", "") or ""),
-                    "attributes": dict(getattr(e, "attributes", {}) or {}),
+                    "uuid": str(rec.get("uuid") or ""),
+                    "name": rec.get("name") or "",
+                    "fact": rec.get("fact") or "",
+                    "source_node_uuid": str(rec.get("source_node_uuid") or ""),
+                    "target_node_uuid": str(rec.get("target_node_uuid") or ""),
+                    "attributes": clean_attrs,
                     "created_at": (
-                        str(e.created_at) if getattr(e, "created_at", None) else None
+                        str(rec["created_at"]) if rec.get("created_at") else None
                     ),
                     "valid_at": (
-                        str(e.valid_at) if getattr(e, "valid_at", None) else None
+                        str(rec["valid_at"]) if rec.get("valid_at") else None
                     ),
                     "invalid_at": (
-                        str(e.invalid_at) if getattr(e, "invalid_at", None) else None
+                        str(rec["invalid_at"]) if rec.get("invalid_at") else None
                     ),
                 }
             )
