@@ -16,6 +16,13 @@ openai>=1.0.0
 # ============= Zep Cloud =============
 zep-cloud==3.13.0
 
+# ============= Local Graph (GRAPH_PROVIDER=local) =============
+# graphiti-core + Neo4j driver for local knowledge-graph mode
+# Install: pip install graphiti-core neo4j
+# (already present in .venv; listed here for documentation)
+graphiti-core>=0.28.0
+neo4j>=5.0.0
+
 # ============= OASIS 社交媒体模拟 =============
 # OASIS 社交模拟框架
 camel-oasis==0.2.5

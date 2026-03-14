@@ -34,6 +34,17 @@ class Config:
     
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')
+
+    # ---- Graph provider selection ----
+    # Set GRAPH_PROVIDER=local to use Graphiti + local Neo4j instead of Zep Cloud.
+    # Defaults to "zep" for backward-compatibility.
+    GRAPH_PROVIDER = os.environ.get('GRAPH_PROVIDER', 'zep').strip().lower()
+
+    # Local Neo4j connection (used when GRAPH_PROVIDER=local)
+    NEO4J_URI = os.environ.get('NEO4J_URI', 'bolt://localhost:7687')
+    NEO4J_USER = os.environ.get('NEO4J_USER', 'neo4j')
+    NEO4J_PASSWORD = os.environ.get('NEO4J_PASSWORD', 'mirofish123')
+
     
     # 文件上传配置
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB
@@ -69,7 +80,10 @@ class Config:
         errors = []
         if not cls.LLM_API_KEY:
             errors.append("LLM_API_KEY 未配置")
-        if not cls.ZEP_API_KEY:
-            errors.append("ZEP_API_KEY 未配置")
+        # Only require ZEP_API_KEY when running in Zep Cloud mode
+        if cls.GRAPH_PROVIDER != 'local' and not cls.ZEP_API_KEY:
+            errors.append(
+                "ZEP_API_KEY 未配置 (set GRAPH_PROVIDER=local to use local Neo4j instead)"
+            )
         return errors
 
