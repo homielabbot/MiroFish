@@ -27,10 +27,35 @@ class Config:
     # JSON配置 - 禁用ASCII转义，让中文直接显示（而不是 \uXXXX 格式）
     JSON_AS_ASCII = False
     
-    # LLM配置（统一使用OpenAI格式）
+    # ===== LLM / OpenAI 认证配置 =====
+    #
+    # MiroFish 支持两种认证模式：
+    #
+    # Mode A — API Key（推荐用于后台/无人值守任务）
+    #   LLM_API_KEY:   API 密钥（可来自 OpenAI、阿里云百炼等兼容平台）
+    #   LLM_BASE_URL:  API 基础 URL（默认 OpenAI；可改为代理或第三方）
+    #   LLM_MODEL_NAME: 模型名称
+    #
+    # Mode B — OAuth / 用户登录令牌（用于用户交互式调用）
+    #   通过 POST /api/auth/openai/credential 存储 OAuth 令牌
+    #   完整 OAuth 2.0 PKCE 流程见 docs/openai-oauth.md（待实现）
+    #   OPENAI_CLIENT_ID:     OAuth App Client ID（未来 OAuth 流程使用）
+    #   OPENAI_CLIENT_SECRET: OAuth App Client Secret（未来 OAuth 流程使用）
+    #   OPENAI_REDIRECT_URI:  OAuth 回调 URI（未来 OAuth 流程使用）
+    #
+    # 注意：ChatGPT 网页登录 ≠ API 配额。两种模式的配额/账单是独立的。
+    # 后台报告生成等长时任务必须使用 API Key 模式（Mode A）。
+    #
     LLM_API_KEY = os.environ.get('LLM_API_KEY')
     LLM_BASE_URL = os.environ.get('LLM_BASE_URL', 'https://api.openai.com/v1')
     LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'gpt-4o-mini')
+
+    # OAuth 配置（Mode B — 暂未完整实现，用于未来 OAuth 流程）
+    OPENAI_CLIENT_ID = os.environ.get('OPENAI_CLIENT_ID')
+    OPENAI_CLIENT_SECRET = os.environ.get('OPENAI_CLIENT_SECRET')
+    OPENAI_REDIRECT_URI = os.environ.get(
+        'OPENAI_REDIRECT_URI', 'http://localhost:5000/api/auth/openai/callback'
+    )
     
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')

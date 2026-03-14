@@ -1,6 +1,22 @@
 """
 LLM客户端封装
 统一使用OpenAI格式调用
+
+Dual-auth support
+-----------------
+LLMClient now accepts credentials from two modes:
+
+  Mode A — API Key (env vars LLM_API_KEY / LLM_BASE_URL / LLM_MODEL_NAME):
+      LLMClient()  or  LLMClient(api_key="sk-...", base_url="...", model="...")
+
+  Mode B — OAuth token (user-scoped, stored in CredentialStore):
+      Use CredentialStore.resolve(credential_id=...) to get a ResolvedCredential,
+      then pass it to LLMClient.from_resolved():
+          resolved = CredentialStore.resolve(credential_id="user_abc")
+          client   = LLMClient.from_resolved(resolved)
+
+Background / unattended jobs should always use Mode A (API key from env vars).
+Interactive / user-scoped calls may use Mode B when an OAuth token is available.
 """
 
 import json
@@ -12,24 +28,74 @@ from ..config import Config
 
 
 class LLMClient:
-    """LLM客户端"""
-    
+    """LLM客户端 — supports both API-key mode and OAuth token mode."""
+
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+
     def __init__(
         self,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        model: Optional[str] = None
+        model: Optional[str] = None,
+        *,
+        auth_mode: str = "api_key",
+        credential_id: Optional[str] = None,
     ):
+        """
+        Create an LLMClient in API-key mode (default).
+
+        Parameters
+        ----------
+        api_key:
+            The API key (or OAuth access token in oauth mode).
+            Falls back to Config.LLM_API_KEY if not provided.
+        base_url:
+            LLM base URL.  Falls back to Config.LLM_BASE_URL.
+        model:
+            Model name.  Falls back to Config.LLM_MODEL_NAME.
+        auth_mode:
+            "api_key" (default) or "oauth".  Stored for introspection only;
+            does not affect the actual HTTP call (both send a Bearer token).
+        credential_id:
+            Credential ID used when auth_mode="oauth", stored for audit logging.
+        """
         self.api_key = api_key or Config.LLM_API_KEY
         self.base_url = base_url or Config.LLM_BASE_URL
         self.model = model or Config.LLM_MODEL_NAME
-        
+        self.auth_mode = auth_mode
+        self.credential_id = credential_id
+
         if not self.api_key:
             raise ValueError("LLM_API_KEY 未配置")
-        
+
         self.client = OpenAI(
             api_key=self.api_key,
-            base_url=self.base_url
+            base_url=self.base_url,
+        )
+
+    @classmethod
+    def from_resolved(cls, resolved: Any) -> "LLMClient":
+        """
+        Create an LLMClient from a ResolvedCredential (returned by
+        CredentialStore.resolve()).
+
+        This is the preferred way to create an auth-aware client when the
+        caller holds a ResolvedCredential object.
+
+        Example
+        -------
+            from app.services.llm_credential_store import CredentialStore
+            resolved = CredentialStore.resolve(credential_id="user_abc")
+            client   = LLMClient.from_resolved(resolved)
+        """
+        return cls(
+            api_key=resolved.api_key,
+            base_url=resolved.base_url,
+            model=resolved.model,
+            auth_mode=resolved.mode,
+            credential_id=resolved.credential_id,
         )
     
     def chat(
