@@ -125,10 +125,15 @@ def _convert_messages_to_codex_input(messages: List[Dict[str, str]]) -> tuple[Op
         # Map assistant → assistant, everything else → user
         codex_role = "assistant" if role == "assistant" else "user"
 
+        # Codex Responses API uses different content types per role:
+        #   user messages     → "input_text"
+        #   assistant messages → "output_text"
+        content_type = "output_text" if codex_role == "assistant" else "input_text"
+
         if isinstance(content, str):
             input_messages.append({
                 "role": codex_role,
-                "content": [{"type": "input_text", "text": content}],
+                "content": [{"type": content_type, "text": content}],
             })
         elif isinstance(content, list):
             # Already structured (images etc.) — pass through as-is
@@ -136,7 +141,7 @@ def _convert_messages_to_codex_input(messages: List[Dict[str, str]]) -> tuple[Op
         else:
             input_messages.append({
                 "role": codex_role,
-                "content": [{"type": "input_text", "text": str(content)}],
+                "content": [{"type": content_type, "text": str(content)}],
             })
 
     return system_prompt, input_messages
