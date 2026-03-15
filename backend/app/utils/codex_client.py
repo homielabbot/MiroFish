@@ -149,7 +149,14 @@ def _build_request_body(
     temperature: Optional[float] = None,
     session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build the Codex Responses API request body."""
+    """Build the Codex Responses API request body.
+
+    NOTE: The Codex Responses endpoint (chatgpt.com/backend-api/codex/responses)
+    does NOT support the ``temperature`` parameter — sending it causes a 400
+    "Unsupported parameter: temperature" error.  The parameter is accepted by
+    the caller interface for compatibility with LLMClient, but is intentionally
+    omitted from the request body.
+    """
     body: Dict[str, Any] = {
         "model": model,
         "store": False,
@@ -162,8 +169,8 @@ def _build_request_body(
     }
     if system_prompt is not None:
         body["instructions"] = system_prompt
-    if temperature is not None:
-        body["temperature"] = temperature
+    # temperature is intentionally NOT included — the Codex Responses endpoint
+    # rejects it with 400 "Unsupported parameter: temperature".
     if session_id:
         body["prompt_cache_key"] = session_id
     return body
@@ -353,7 +360,15 @@ class CodexClient:
             stream=True,
             timeout=self.timeout,
         )
-        response.raise_for_status()
+        if not response.ok:
+            # Read the error body for diagnostics before raising
+            try:
+                err_body = response.text[:1000]
+            except Exception:
+                err_body = "(could not read response body)"
+            raise RuntimeError(
+                f"Codex endpoint returned HTTP {response.status_code}: {err_body}"
+            )
         return _parse_sse_stream(response)
 
     def chat_json(
