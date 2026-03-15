@@ -30,6 +30,9 @@ from typing import Any, Callable, Dict, List, Optional
 from ..utils.logger import get_logger
 from .graph_provider import GraphProvider
 
+# Checkpoint directory for graph-build resume support
+_CHECKPOINT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", ".graphiti_checkpoints")
+
 logger = get_logger("mirofish.graphiti_graph_provider")
 
 try:
@@ -130,20 +133,120 @@ class GraphitiGraphProvider(GraphProvider):
     def _get_client(self) -> Graphiti:
         with self._client_lock:
             if self._client is None:
-                # Graphiti defaults to OpenAIClient() which reads OPENAI_API_KEY.
-                # Bridge MiroFish's LLM_API_KEY so users don't need a separate env var.
-                import os
                 from ..config import Config
-                if Config.LLM_API_KEY and not os.environ.get('OPENAI_API_KEY'):
-                    os.environ['OPENAI_API_KEY'] = Config.LLM_API_KEY
-                if Config.LLM_BASE_URL and not os.environ.get('OPENAI_BASE_URL'):
-                    os.environ['OPENAI_BASE_URL'] = Config.LLM_BASE_URL
 
-                self._client = Graphiti(
+                # ---------------------------------------------------------------
+                # LLM client selection
+                # ---------------------------------------------------------------
+                # In Codex mode: use GraphitiCodexLLMClient (routes all LLM
+                # calls through the ChatGPT Codex OAuth endpoint, serialised
+                # with rate-limit backoff).
+                #
+                # In api_key mode: use OpenAIGenericClient which reads
+                # OPENAI_API_KEY directly.
+                #
+                # IMPORTANT: Set SEMAPHORE_LIMIT=1 in Codex mode so Graphiti's
+                # internal concurrent gather() calls are serialised — otherwise
+                # multiple internal LLM calls per episode fire simultaneously
+                # and all hit the Codex rate limit together.
+                # ---------------------------------------------------------------
+
+                if Config.MODELING_BACKEND == "codex":
+                    from .graphiti_codex_llm_client import GraphitiCodexLLMClient, NoOpCrossEncoder
+                    llm_client = GraphitiCodexLLMClient()
+                    cross_encoder = NoOpCrossEncoder()
+                    # Force Graphiti's internal concurrency to 1 for Codex mode
+                    if not os.environ.get("SEMAPHORE_LIMIT"):
+                        os.environ["SEMAPHORE_LIMIT"] = "1"
+                    max_coroutines = 1
+                    logger.info(
+                        "[GraphitiGraphProvider] Codex mode: using GraphitiCodexLLMClient "
+                        "(SEMAPHORE_LIMIT=1, serialised) + NoOpCrossEncoder"
+                    )
+                else:
+                    # api_key mode — bridge MiroFish's LLM_API_KEY
+                    if Config.LLM_API_KEY and not os.environ.get('OPENAI_API_KEY'):
+                        os.environ['OPENAI_API_KEY'] = Config.LLM_API_KEY
+                    if Config.LLM_BASE_URL and not os.environ.get('OPENAI_BASE_URL'):
+                        os.environ['OPENAI_BASE_URL'] = Config.LLM_BASE_URL
+                    llm_client = None  # let Graphiti default to OpenAIClient
+                    cross_encoder = None  # let Graphiti default
+                    max_coroutines = None
+                    logger.info("[GraphitiGraphProvider] api_key mode: using default OpenAIClient")
+
+                # ---------------------------------------------------------------
+                # Embedder selection
+                # ---------------------------------------------------------------
+                # Strategy:
+                #   1. In Codex mode, try EMBEDDER_API_KEY (a separate key for
+                #      embeddings only, if the user has one). Falls back to
+                #      LocalHashEmbedder so the graph build succeeds end-to-end
+                #      without any external embedding API.
+                #   2. In api_key mode, bridge LLM_API_KEY → OPENAI_API_KEY
+                #      and let Graphiti use its default OpenAIEmbedder.
+                #
+                # NOTE: LocalHashEmbedder produces deterministic vector embeddings
+                # from text hashes (1024-d, L2-normalised).  Entity extraction and
+                # edge creation work fully; semantic nearest-neighbour search will
+                # not be meaningful but the graph is built and queryable via Cypher.
+                # ---------------------------------------------------------------
+                from graphiti_core.embedder import OpenAIEmbedder
+                from graphiti_core.embedder.openai import OpenAIEmbedderConfig
+                from .graphiti_codex_llm_client import LocalHashEmbedder
+
+                # Dedicated embedder key takes precedence (allows upgrading embeddings
+                # independently of the graph LLM backend)
+                embed_api_key = os.environ.get("EMBEDDER_API_KEY")
+
+                if Config.MODELING_BACKEND == "codex":
+                    if embed_api_key:
+                        embedder = OpenAIEmbedder(
+                            config=OpenAIEmbedderConfig(
+                                api_key=embed_api_key,
+                                base_url="https://api.openai.com/v1",
+                            )
+                        )
+                        logger.info(
+                            "[GraphitiGraphProvider] Codex mode embedder: "
+                            "OpenAIEmbedder with EMBEDDER_API_KEY"
+                        )
+                    else:
+                        embedder = LocalHashEmbedder()
+                        logger.info(
+                            "[GraphitiGraphProvider] Codex mode embedder: "
+                            "LocalHashEmbedder (deterministic hash vectors, no API key needed). "
+                            "Set EMBEDDER_API_KEY to upgrade to semantic embeddings."
+                        )
+                else:
+                    # api_key mode — bridge LLM_API_KEY
+                    if Config.LLM_API_KEY and not os.environ.get('OPENAI_API_KEY'):
+                        os.environ['OPENAI_API_KEY'] = Config.LLM_API_KEY
+                    if Config.LLM_BASE_URL and not os.environ.get('OPENAI_BASE_URL'):
+                        os.environ['OPENAI_BASE_URL'] = Config.LLM_BASE_URL
+                    embedder = None  # Graphiti defaults to OpenAIEmbedder via env
+                    logger.info(
+                        "[GraphitiGraphProvider] api_key mode embedder: "
+                        "OpenAIEmbedder (via OPENAI_API_KEY)"
+                    )
+
+                # ---------------------------------------------------------------
+                # Build Graphiti client
+                # ---------------------------------------------------------------
+                kwargs: dict = dict(
                     uri=self._neo4j_uri,
                     user=self._neo4j_user,
                     password=self._neo4j_password,
                 )
+                if llm_client is not None:
+                    kwargs["llm_client"] = llm_client
+                if embedder is not None:
+                    kwargs["embedder"] = embedder
+                if cross_encoder is not None:
+                    kwargs["cross_encoder"] = cross_encoder
+                if max_coroutines is not None:
+                    kwargs["max_coroutines"] = max_coroutines
+
+                self._client = Graphiti(**kwargs)
                 _run_async(self._client.build_indices_and_constraints())
                 logger.info(
                     f"Graphiti client initialised — Neo4j at {self._neo4j_uri}"
@@ -234,8 +337,9 @@ class GraphitiGraphProvider(GraphProvider):
     # ------------------------------------------------------------------
 
     # Backoff delays (seconds) for successive retry attempts on rate-limit errors.
-    # Attempt 0 → wait 30 s, attempt 1 → wait 60 s, attempt 2 → wait 120 s.
-    _RATE_LIMIT_BACKOFF = [30, 60, 120]
+    # Conservative defaults; GraphitiCodexLLMClient adds its own inner backoff
+    # on top of these outer per-chunk retries.
+    _RATE_LIMIT_BACKOFF = [15, 30, 60, 120, 180]
 
     @staticmethod
     def _is_rate_limit_error(exc: Exception) -> bool:
@@ -246,7 +350,52 @@ class GraphitiGraphProvider(GraphProvider):
             or "ratelimit" in msg
             or "429" in msg
             or "too many requests" in msg
+            or "quota" in msg
         )
+
+    # ------------------------------------------------------------------
+    # Checkpoint helpers
+    # ------------------------------------------------------------------
+
+    def _checkpoint_path(self, graph_id: str) -> str:
+        """Return the path to this graph's chunk-progress checkpoint file."""
+        import os
+        chk_dir = os.path.normpath(_CHECKPOINT_DIR)
+        os.makedirs(chk_dir, exist_ok=True)
+        return os.path.join(chk_dir, f"{graph_id}_progress.json")
+
+    def _load_checkpoint(self, graph_id: str) -> dict:
+        """Load checkpoint dict for *graph_id*; returns empty dict if none."""
+        path = self._checkpoint_path(graph_id)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def _save_checkpoint(self, graph_id: str, data: dict) -> None:
+        """Persist checkpoint data for *graph_id*."""
+        path = self._checkpoint_path(graph_id)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception as exc:
+            logger.warning(f"[checkpoint] Failed to save checkpoint for {graph_id}: {exc}")
+
+    def _delete_checkpoint(self, graph_id: str) -> None:
+        """Remove the checkpoint file after successful completion."""
+        path = self._checkpoint_path(graph_id)
+        try:
+            import os as _os
+            _os.remove(path)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            logger.debug(f"[checkpoint] Could not delete checkpoint {path}: {exc}")
+
+    # ------------------------------------------------------------------
+    # add_text_batches — with checkpoint/resume + robust rate-limit retry
+    # ------------------------------------------------------------------
 
     def add_text_batches(
         self,
@@ -262,32 +411,74 @@ class GraphitiGraphProvider(GraphProvider):
         episode names we chose).  'Wait for processing' is implicit —
         add_episode is synchronous from the caller's perspective.
 
-        Rate-limit handling
+        Checkpoint / Resume
         -------------------
-        When Graphiti / the underlying LLM provider returns a rate-limit
-        error the method waits with exponential back-off (30 s → 60 s →
-        120 s) and retries up to ``len(_RATE_LIMIT_BACKOFF)`` times before
-        giving up on a single chunk.
+        Progress is persisted after each successful chunk so that a
+        restart (e.g. after process kill due to long-running build) can
+        skip already-completed chunks rather than starting from scratch.
+        The checkpoint is deleted on clean completion.
+
+        Rate-limit handling (two-layer)
+        --------------------------------
+        Layer 1 (inner) — GraphitiCodexLLMClient handles per-LLM-call
+          backoff with up to 10 retries and jitter.
+
+        Layer 2 (outer, here) — per-chunk exponential back-off across
+          _RATE_LIMIT_BACKOFF entries before marking a chunk failed.
 
         If the overall failure rate exceeds 50 % after retries a
         ``RuntimeError`` is raised so the build task is marked FAILED
         rather than silently succeeding with 0 nodes/edges.
+
+        Inter-chunk pacing
+        ------------------
+        In Codex mode a CODEX_INTER_CHUNK_DELAY_SECS (default 5 s) sleep
+        is inserted between chunks to avoid burst rate-limits from the
+        many LLM calls each chunk triggers internally.
         """
+        from ..config import Config
+
         client = self._get_client()
         entity_types = self._build_entity_types(graph_id)
+
+        # Inter-chunk pacing (Codex only — API-key mode can go faster)
+        inter_chunk_delay = (
+            float(os.environ.get("CODEX_INTER_CHUNK_DELAY_SECS", "5"))
+            if Config.MODELING_BACKEND == "codex"
+            else 0.0
+        )
+
+        # Load checkpoint (may contain previously completed chunk indices)
+        checkpoint = self._load_checkpoint(graph_id)
+        completed_set: set = set(checkpoint.get("completed_indices", []))
+        saved_ids: dict = checkpoint.get("episode_ids", {})  # str(index) → ep_uuid
 
         episode_ids: List[str] = []
         failed_chunks: List[int] = []
         total = len(chunks)
         max_retries = len(self._RATE_LIMIT_BACKOFF)
 
+        # Restore already-completed ids in order
+        for i in range(total):
+            if i in completed_set:
+                episode_ids.append(saved_ids.get(str(i), ""))
+
         for i, chunk in enumerate(chunks):
+            # Skip already-completed chunks (resume support)
+            if i in completed_set:
+                if progress_callback:
+                    progress_callback(
+                        f"Chunk {i + 1}/{total} already completed (resuming)…",
+                        (i + 1) / total,
+                    )
+                continue
+
             ep_name = f"{graph_id}_chunk_{i:04d}"
 
             if progress_callback:
                 progress_callback(
                     f"Adding chunk {i + 1}/{total} to local graph…",
-                    (i + 1) / total,
+                    i / total,
                 )
 
             last_exc: Optional[Exception] = None
@@ -314,8 +505,21 @@ class GraphitiGraphProvider(GraphProvider):
                         getattr(getattr(result, "episode", None), "uuid", None) or ""
                     )
                     episode_ids.append(ep_uuid_val)
-                    logger.debug(f"Added episode {ep_name} ({len(chunk)} chars)")
+                    logger.info(
+                        f"[chunk {i + 1}/{total}] Added episode {ep_name} "
+                        f"({len(chunk)} chars) → {ep_uuid_val or '(no uuid)'}"
+                    )
                     succeeded = True
+
+                    # Persist checkpoint
+                    completed_set.add(i)
+                    saved_ids[str(i)] = ep_uuid_val
+                    self._save_checkpoint(graph_id, {
+                        "completed_indices": list(completed_set),
+                        "episode_ids": saved_ids,
+                        "total": total,
+                        "graph_id": graph_id,
+                    })
                     break
 
                 except Exception as exc:
@@ -323,50 +527,61 @@ class GraphitiGraphProvider(GraphProvider):
                     if self._is_rate_limit_error(exc) and attempt < max_retries:
                         delay = self._RATE_LIMIT_BACKOFF[attempt]
                         logger.warning(
-                            f"Rate limit hit on chunk {i} (attempt {attempt + 1}/"
-                            f"{max_retries + 1}). Retrying in {delay}s… — {exc}"
+                            f"[chunk {i + 1}/{total}] Rate limit hit (attempt "
+                            f"{attempt + 1}/{max_retries + 1}). Retrying in {delay}s… — {exc}"
                         )
                         if progress_callback:
                             progress_callback(
-                                f"Rate limit hit on chunk {i + 1}/{total} — "
-                                f"waiting {delay}s before retry {attempt + 1}/{max_retries}…",
+                                f"Rate limit — chunk {i + 1}/{total}. "
+                                f"Waiting {delay}s (retry {attempt + 1}/{max_retries})…",
                                 i / total,
                             )
                         time.sleep(delay)
                     else:
-                        # Non-rate-limit error, or exhausted retries — give up on chunk.
+                        # Non-rate-limit error, or exhausted outer retries
                         logger.warning(
-                            f"Failed to add chunk {i} after {attempt + 1} attempt(s): {exc}"
+                            f"[chunk {i + 1}/{total}] Failed after {attempt + 1} attempt(s): {exc}"
                         )
                         break
 
             if not succeeded:
                 failed_chunks.append(i)
 
+            # Inter-chunk pacing (even on failure, to avoid hammering the endpoint)
+            if inter_chunk_delay > 0 and i < total - 1:
+                time.sleep(inter_chunk_delay)
+
         # ------------------------------------------------------------------
         # Failure-rate guard: surface honest result to the caller.
         # ------------------------------------------------------------------
-        failure_rate = len(failed_chunks) / total if total > 0 else 0.0
+        pending = total - len(completed_set)  # chunks still outstanding
+        failed_count = len(failed_chunks)
+        successful_count = len(completed_set)
+        failure_rate = failed_count / total if total > 0 else 0.0
 
         if failure_rate > 0.5:
             raise RuntimeError(
-                f"Ingestion aborted: {len(failed_chunks)}/{total} chunks failed after "
+                f"Ingestion aborted: {failed_count}/{total} chunks failed after "
                 f"retries ({failure_rate:.0%} failure rate > 50 % threshold). "
                 f"Last error: {last_exc}. "
-                f"Failed chunk indices: {failed_chunks}"
+                f"Failed chunk indices: {failed_chunks}. "
+                f"Checkpoint saved — restart to resume from chunk {min(failed_chunks, default=0)}."
             )
 
         if failed_chunks:
             logger.warning(
                 f"Partial ingestion for graph {graph_id}: "
-                f"{len(failed_chunks)}/{total} chunks failed — "
+                f"{failed_count}/{total} chunks failed — "
                 f"failed indices: {failed_chunks}"
             )
+        else:
+            # All done — clean up checkpoint
+            self._delete_checkpoint(graph_id)
 
         if progress_callback:
-            progress = f"Ingested {len(episode_ids)}/{total} chunks"
+            progress = f"Ingested {successful_count}/{total} chunks"
             if failed_chunks:
-                progress += f" ({len(failed_chunks)} failed)"
+                progress += f" ({failed_count} failed)"
             progress_callback(progress, 1.0)
 
         return episode_ids
