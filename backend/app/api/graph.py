@@ -432,13 +432,35 @@ def build_graph():
                     progress=15
                 )
                 
-                episode_ids = provider.add_text_batches(
-                    graph_id, 
-                    chunks,
-                    batch_size=3,
-                    progress_callback=add_progress_callback
-                )
-                
+                ingestion_warnings: list = []
+
+                try:
+                    episode_ids = provider.add_text_batches(
+                        graph_id, 
+                        chunks,
+                        batch_size=3,
+                        progress_callback=add_progress_callback
+                    )
+                except RuntimeError as ingest_err:
+                    # Majority of chunks failed — surface as a real build failure.
+                    build_logger.error(
+                        f"[{task_id}] Ingestion failed with majority chunk errors: {ingest_err}"
+                    )
+                    raise
+
+                # Partial ingestion: some chunks succeeded but fewer episode_ids
+                # than chunks means silent failures occurred; warn, don't abort.
+                if len(episode_ids) < total_chunks:
+                    failed_count = total_chunks - len(episode_ids)
+                    ingestion_warnings.append(
+                        f"{failed_count}/{total_chunks} chunks failed to ingest "
+                        f"(but failure rate ≤ 50 % — build continues with partial data)"
+                    )
+                    build_logger.warning(
+                        f"[{task_id}] Partial ingestion: {failed_count}/{total_chunks} "
+                        f"chunks failed"
+                    )
+
                 # 等待处理完成
                 task_manager.update_task(
                     task_id,
@@ -464,26 +486,47 @@ def build_graph():
                 )
                 graph_data = provider.get_graph_data(graph_id)
                 
+                node_count = graph_data.get("node_count", 0)
+                edge_count = graph_data.get("edge_count", 0)
+
+                # Honest success guard: if we ingested ≥1 episode but got 0 nodes,
+                # that's a processing failure (Neo4j/Graphiti didn't extract anything).
+                # Surface as a partial-failure warning rather than fake success.
+                if node_count == 0 and len(episode_ids) > 0:
+                    ingestion_warnings.append(
+                        f"Graph processing produced 0 nodes despite {len(episode_ids)} "
+                        f"ingested episodes — Neo4j/Graphiti may not have finished "
+                        f"extraction or the LLM calls all failed silently."
+                    )
+                    build_logger.warning(
+                        f"[{task_id}] 0 nodes extracted despite {len(episode_ids)} "
+                        f"ingested episodes — possible silent LLM extraction failure."
+                    )
+
                 # 更新项目状态
                 project.status = ProjectStatus.GRAPH_COMPLETED
                 ProjectManager.save_project(project)
                 
-                node_count = graph_data.get("node_count", 0)
-                edge_count = graph_data.get("edge_count", 0)
                 build_logger.info(f"[{task_id}] 图谱构建完成: graph_id={graph_id}, 节点={node_count}, 边={edge_count}")
                 
+                completion_message = "图谱构建完成"
+                if ingestion_warnings:
+                    completion_message = "图谱构建完成 (部分警告: " + "; ".join(ingestion_warnings) + ")"
+
                 # 完成
                 task_manager.update_task(
                     task_id,
                     status=TaskStatus.COMPLETED,
-                    message="图谱构建完成",
+                    message=completion_message,
                     progress=100,
                     result={
                         "project_id": project_id,
                         "graph_id": graph_id,
                         "node_count": node_count,
                         "edge_count": edge_count,
-                        "chunk_count": total_chunks
+                        "chunk_count": total_chunks,
+                        "episodes_ingested": len(episode_ids),
+                        "warnings": ingestion_warnings,
                     }
                 )
                 

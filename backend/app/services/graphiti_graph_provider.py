@@ -233,6 +233,21 @@ class GraphitiGraphProvider(GraphProvider):
     # Ingestion
     # ------------------------------------------------------------------
 
+    # Backoff delays (seconds) for successive retry attempts on rate-limit errors.
+    # Attempt 0 → wait 30 s, attempt 1 → wait 60 s, attempt 2 → wait 120 s.
+    _RATE_LIMIT_BACKOFF = [30, 60, 120]
+
+    @staticmethod
+    def _is_rate_limit_error(exc: Exception) -> bool:
+        """Return True when *exc* looks like a provider rate-limit response."""
+        msg = str(exc).lower()
+        return (
+            "rate limit" in msg
+            or "ratelimit" in msg
+            or "429" in msg
+            or "too many requests" in msg
+        )
+
     def add_text_batches(
         self,
         graph_id: str,
@@ -246,12 +261,25 @@ class GraphitiGraphProvider(GraphProvider):
         Returns a list of episode UUIDs (which for Graphiti are the
         episode names we chose).  'Wait for processing' is implicit —
         add_episode is synchronous from the caller's perspective.
+
+        Rate-limit handling
+        -------------------
+        When Graphiti / the underlying LLM provider returns a rate-limit
+        error the method waits with exponential back-off (30 s → 60 s →
+        120 s) and retries up to ``len(_RATE_LIMIT_BACKOFF)`` times before
+        giving up on a single chunk.
+
+        If the overall failure rate exceeds 50 % after retries a
+        ``RuntimeError`` is raised so the build task is marked FAILED
+        rather than silently succeeding with 0 nodes/edges.
         """
         client = self._get_client()
         entity_types = self._build_entity_types(graph_id)
 
         episode_ids: List[str] = []
+        failed_chunks: List[int] = []
         total = len(chunks)
+        max_retries = len(self._RATE_LIMIT_BACKOFF)
 
         for i, chunk in enumerate(chunks):
             ep_name = f"{graph_id}_chunk_{i:04d}"
@@ -262,31 +290,84 @@ class GraphitiGraphProvider(GraphProvider):
                     (i + 1) / total,
                 )
 
-            try:
-                result = _run_async(
-                    client.add_episode(
-                        name=ep_name,
-                        episode_body=chunk,
-                        source_description="mirofish_document",
-                        reference_time=datetime.now(),
-                        source=EpisodeType.text,
-                        group_id=graph_id,
-                        # NOTE: do NOT pass uuid= here; in newer graphiti-core the
-                        # uuid param means "look up existing episode" and will raise
-                        # NodeNotFoundError if the episode doesn't yet exist.
-                        entity_types=entity_types,
+            last_exc: Optional[Exception] = None
+            succeeded = False
+
+            for attempt in range(max_retries + 1):
+                try:
+                    result = _run_async(
+                        client.add_episode(
+                            name=ep_name,
+                            episode_body=chunk,
+                            source_description="mirofish_document",
+                            reference_time=datetime.now(),
+                            source=EpisodeType.text,
+                            group_id=graph_id,
+                            # NOTE: do NOT pass uuid= here; in newer graphiti-core the
+                            # uuid param means "look up existing episode" and will raise
+                            # NodeNotFoundError if the episode doesn't yet exist.
+                            entity_types=entity_types,
+                        )
                     )
-                )
-                # AddEpisodeResults carries the episode node; grab its uuid
-                ep_uuid_val = str(getattr(getattr(result, "episode", None), "uuid", None) or "")
-                episode_ids.append(ep_uuid_val)
-                logger.debug(f"Added episode {ep_name} ({len(chunk)} chars)")
-            except Exception as exc:
-                logger.warning(f"Failed to add chunk {i}: {exc}")
-                # continue — partial ingestion is better than total failure
+                    # AddEpisodeResults carries the episode node; grab its uuid
+                    ep_uuid_val = str(
+                        getattr(getattr(result, "episode", None), "uuid", None) or ""
+                    )
+                    episode_ids.append(ep_uuid_val)
+                    logger.debug(f"Added episode {ep_name} ({len(chunk)} chars)")
+                    succeeded = True
+                    break
+
+                except Exception as exc:
+                    last_exc = exc
+                    if self._is_rate_limit_error(exc) and attempt < max_retries:
+                        delay = self._RATE_LIMIT_BACKOFF[attempt]
+                        logger.warning(
+                            f"Rate limit hit on chunk {i} (attempt {attempt + 1}/"
+                            f"{max_retries + 1}). Retrying in {delay}s… — {exc}"
+                        )
+                        if progress_callback:
+                            progress_callback(
+                                f"Rate limit hit on chunk {i + 1}/{total} — "
+                                f"waiting {delay}s before retry {attempt + 1}/{max_retries}…",
+                                i / total,
+                            )
+                        time.sleep(delay)
+                    else:
+                        # Non-rate-limit error, or exhausted retries — give up on chunk.
+                        logger.warning(
+                            f"Failed to add chunk {i} after {attempt + 1} attempt(s): {exc}"
+                        )
+                        break
+
+            if not succeeded:
+                failed_chunks.append(i)
+
+        # ------------------------------------------------------------------
+        # Failure-rate guard: surface honest result to the caller.
+        # ------------------------------------------------------------------
+        failure_rate = len(failed_chunks) / total if total > 0 else 0.0
+
+        if failure_rate > 0.5:
+            raise RuntimeError(
+                f"Ingestion aborted: {len(failed_chunks)}/{total} chunks failed after "
+                f"retries ({failure_rate:.0%} failure rate > 50 % threshold). "
+                f"Last error: {last_exc}. "
+                f"Failed chunk indices: {failed_chunks}"
+            )
+
+        if failed_chunks:
+            logger.warning(
+                f"Partial ingestion for graph {graph_id}: "
+                f"{len(failed_chunks)}/{total} chunks failed — "
+                f"failed indices: {failed_chunks}"
+            )
 
         if progress_callback:
-            progress_callback(f"Ingested {len(episode_ids)}/{total} chunks", 1.0)
+            progress = f"Ingested {len(episode_ids)}/{total} chunks"
+            if failed_chunks:
+                progress += f" ({len(failed_chunks)} failed)"
+            progress_callback(progress, 1.0)
 
         return episode_ids
 
