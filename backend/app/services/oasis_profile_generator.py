@@ -201,12 +201,14 @@ class OasisProfileGenerator:
 
         # Expose compat attributes so call sites that reference
         # self.api_key / self.base_url / self.model_name / self.client keep working.
-        self.api_key = self._llm_client.api_key
-        self.base_url = self._llm_client.base_url
-        self.model_name = self._llm_client.model
+        # CodexClient uses access_token instead of api_key, and has no .client attr.
+        self.api_key = getattr(self._llm_client, 'api_key', None) or getattr(self._llm_client, 'access_token', None)
+        self.base_url = getattr(self._llm_client, 'base_url', None)
+        self.model_name = getattr(self._llm_client, 'model', None)
         # self.client exposes the underlying openai.OpenAI instance for call sites
         # that still call self.client.chat.completions.create(...) directly.
-        self.client = self._llm_client.client
+        # In Codex mode there is no OpenAI client — use the CodexClient itself.
+        self.client = getattr(self._llm_client, 'client', self._llm_client)
         
         # Zep客户端用于检索丰富上下文
         self.zep_api_key = zep_api_key or Config.ZEP_API_KEY
@@ -537,21 +539,28 @@ class OasisProfileGenerator:
         
         for attempt in range(max_attempts):
             try:
-                response = self.client.chat.completions.create(
-                    model=self.model_name,
-                    messages=[
-                        {"role": "system", "content": self._get_system_prompt(is_individual)},
-                        {"role": "user", "content": prompt}
-                    ],
-                    response_format={"type": "json_object"},
-                    temperature=0.7 - (attempt * 0.1)  # 每次重试降低温度
-                    # 不设置max_tokens，让LLM自由发挥
-                )
+                messages = [
+                    {"role": "system", "content": self._get_system_prompt(is_individual)},
+                    {"role": "user", "content": prompt}
+                ]
                 
-                content = response.choices[0].message.content
+                # Route through _llm_client abstraction for Codex compat.
+                # CodexClient has chat_json(); LLMClient has chat_json() too.
+                if hasattr(self._llm_client, 'chat_json'):
+                    parsed = self._llm_client.chat_json(messages=messages)
+                    content = json.dumps(parsed, ensure_ascii=False)
+                    finish_reason = 'stop'
+                else:
+                    response = self.client.chat.completions.create(
+                        model=self.model_name,
+                        messages=messages,
+                        response_format={"type": "json_object"},
+                        temperature=0.7 - (attempt * 0.1)
+                    )
+                    content = response.choices[0].message.content
+                    finish_reason = response.choices[0].finish_reason
                 
                 # 检查是否被截断（finish_reason不是'stop'）
-                finish_reason = response.choices[0].finish_reason
                 if finish_reason == 'length':
                     logger.warning(f"LLM输出被截断 (attempt {attempt+1}), 尝试修复...")
                     content = self._fix_truncated_json(content)
