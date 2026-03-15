@@ -39,6 +39,7 @@ import asyncio
 import json
 import os
 import random
+import threading
 import time
 from typing import Any, Optional
 
@@ -201,8 +202,12 @@ class GraphitiCodexLLMClient(_GraphitiLLMClient):
     tenacity (which doesn't understand Codex-specific rate-limit signals).
     """
 
-    # Module-level semaphore shared across all instances in a process
+    # Module-level semaphore shared across all instances in a process.
+    # Created lazily on the *dedicated* event loop (via _DedicatedLoop) so
+    # it is always associated with the one loop that runs all Graphiti async
+    # calls — avoiding "Future attached to a different loop" errors.
     _semaphore: Optional[asyncio.Semaphore] = None
+    _semaphore_lock = threading.Lock()
     _last_call_ts: float = 0.0
 
     # ---------------------------------------------------------------------------
@@ -228,13 +233,21 @@ class GraphitiCodexLLMClient(_GraphitiLLMClient):
         self._codex_client = None
 
     # ---------------------------------------------------------------------------
-    # Semaphore (module-level, lazily created inside an event loop)
+    # Semaphore (created on the dedicated event loop, thread-safe init)
     # ---------------------------------------------------------------------------
 
     @classmethod
     def _get_semaphore(cls) -> asyncio.Semaphore:
         if cls._semaphore is None:
-            cls._semaphore = asyncio.Semaphore(_CONCURRENCY)
+            with cls._semaphore_lock:
+                if cls._semaphore is None:
+                    # Create the semaphore directly — asyncio.Semaphore() does
+                    # NOT need to be awaited or created inside a coroutine.
+                    # The old code used run_coroutine_threadsafe() which
+                    # deadlocked when called from a coroutine already running
+                    # on the dedicated loop (the loop can't run a new coroutine
+                    # while it's blocked waiting for .result()).
+                    cls._semaphore = asyncio.Semaphore(_CONCURRENCY)
         return cls._semaphore
 
     # ---------------------------------------------------------------------------
@@ -283,7 +296,20 @@ class GraphitiCodexLLMClient(_GraphitiLLMClient):
             else:
                 msgs.append({"role": "user", "content": instruction})
         else:
-            msgs = messages_dicts
+            msgs = list(messages_dicts)
+
+        # Ensure a system message exists — the Codex Responses endpoint
+        # returns 400 "Instructions are required" when no system role
+        # message is present.  Some Graphiti internal calls omit it.
+        has_system = any(m.get("role") == "system" for m in msgs)
+        if not has_system:
+            msgs.insert(0, {
+                "role": "system",
+                "content": (
+                    "You are a knowledge graph extraction assistant. "
+                    "Follow the user's instructions precisely."
+                ),
+            })
 
         delay = _INITIAL_BACKOFF
         last_exc: Optional[Exception] = None
