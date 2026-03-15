@@ -53,42 +53,58 @@ except ImportError:
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+class _DedicatedLoop:
+    """
+    A single long-lived event loop running in a dedicated daemon thread.
+
+    ALL async Graphiti calls are funnelled through this loop so that:
+      • asyncio.Semaphore instances stay on one loop (no "Future attached
+        to a different loop" errors).
+      • Coroutine objects are never re-awaited across different loops.
+      • Worker threads from Flask/threading can safely submit coroutines
+        via run_coroutine_threadsafe().
+    """
+
+    _instance: "_DedicatedLoop | None" = None
+    _lock = threading.Lock()
+
+    def __init__(self):
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._run_forever, daemon=True, name="graphiti-event-loop"
+        )
+        self._thread.start()
+
+    def _run_forever(self):
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    @classmethod
+    def get(cls) -> "_DedicatedLoop":
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = cls()
+        return cls._instance
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        return self._loop
+
+    def run(self, coro):
+        """Submit *coro* to the dedicated loop and block until it completes."""
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return future.result()  # blocks the calling thread
+
+
 def _run_async(coro):
-    """Run a coroutine from synchronous code, creating an event loop if needed."""
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_closed():
-            raise RuntimeError("closed")
-        if loop.is_running():
-            # We're inside an already-running loop (e.g. Jupyter / async test).
-            # Use a new thread to avoid blocking.
-            result_holder = {}
-            error_holder = {}
+    """Run a coroutine from synchronous code on the dedicated event loop thread.
 
-            def _thread_run():
-                new_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(new_loop)
-                try:
-                    result_holder["v"] = new_loop.run_until_complete(coro)
-                except Exception as exc:
-                    error_holder["e"] = exc
-                finally:
-                    new_loop.close()
-
-            t = threading.Thread(target=_thread_run, daemon=True)
-            t.start()
-            t.join()
-            if "e" in error_holder:
-                raise error_holder["e"]
-            return result_holder.get("v")
-        return loop.run_until_complete(coro)
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            return loop.run_until_complete(coro)
-        finally:
-            pass  # keep loop open for subsequent calls in same thread
+    This replaces the old per-call loop creation that caused "Future attached
+    to a different loop" and "cannot reuse already awaited coroutine" errors
+    when multiple chunks were ingested sequentially from a worker thread.
+    """
+    return _DedicatedLoop.get().run(coro)
 
 
 # ---------------------------------------------------------------------------
@@ -246,8 +262,18 @@ class GraphitiGraphProvider(GraphProvider):
                 if max_coroutines is not None:
                     kwargs["max_coroutines"] = max_coroutines
 
-                self._client = Graphiti(**kwargs)
-                _run_async(self._client.build_indices_and_constraints())
+                # CRITICAL: Graphiti (and its Neo4j AsyncGraphDatabase driver)
+                # must be constructed ON the dedicated event loop thread.
+                # If constructed on the Flask worker thread, the Neo4j driver's
+                # internal connection pool binds to the wrong loop, causing
+                # "Future attached to a different loop" on every subsequent
+                # add_episode() call.
+                async def _init_client():
+                    client = Graphiti(**kwargs)
+                    await client.build_indices_and_constraints()
+                    return client
+
+                self._client = _run_async(_init_client())
                 logger.info(
                     f"Graphiti client initialised — Neo4j at {self._neo4j_uri}"
                 )
