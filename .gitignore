@@ -59,5 +59,15 @@ backend/uploads/
 # Seed / sample docs — project-specific data, not for public fork
 seeds/
 
-# Docker 数据
+# Credentials / user data
+backend/uploads/
+credentials/
+
+# Debug / ad-hoc test scripts (keep tests/ dir)
+backend/test_*.py
+
+# Lock files (backend — uv.lock can be regenerated)
+backend/uv.lock
+
+# Docker data
 data/
